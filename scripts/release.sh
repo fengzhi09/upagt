@@ -43,7 +43,7 @@ fi
 
 if [ -n "${GITEE_TOKEN:-}" ]; then
   gitee_repo="${UPAGT_GITEE_REPO:-fengzhi09/upagt}"
-  body=$(printf '{"access_token":"%s","tag_name":"%s","name":"%s","body":"upagt %s"}' \
+  body=$(printf '{"access_token":"%s","tag_name":"%s","name":"%s","body":"upagt %s","target_commitish":"main"}' \
     "$GITEE_TOKEN" "$tag" "$tag" "$version")
   rel=$(curl -fsSL -X POST -H "Content-Type: application/json" -d "$body" \
     "https://gitee.com/api/v5/repos/$gitee_repo/releases")

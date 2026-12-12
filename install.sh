@@ -56,7 +56,7 @@ if ! curl -fsSL -o "$tmp/$asset" "$base/$asset"; then
 fi
 curl -fsSL -o "$tmp/checksums.txt" "$base/checksums.txt" || die "下载校验文件失败"
 
-expected=$(grep " $asset$" "$tmp/checksums.txt" | awk '{print $1}' | head -1)
+expected=$(awk -v a="$asset" '{n=$NF; if (n == a || n == "./" a) { print $1; exit } }' "$tmp/checksums.txt")
 [ -n "$expected" ] || die "校验文件里没有 $asset"
 if command -v sha256sum >/dev/null 2>&1; then
   actual=$(sha256sum "$tmp/$asset" | awk '{print $1}')
@@ -74,10 +74,15 @@ else
   tar -xzf "$tmp/$asset" -C "$tmp" || die "解压失败"
 fi
 
+bin=upagt
+if [ "$os" = windows ]; then
+  bin=upagt.exe
+fi
+
 mkdir -p "$INSTALL_DIR"
-cp "$tmp/upagt" "$INSTALL_DIR/upagt"
-chmod 0755 "$INSTALL_DIR/upagt"
-log "已安装 upagt $VERSION 到 $INSTALL_DIR/upagt"
+cp "$tmp/$bin" "$INSTALL_DIR/$bin"
+chmod 0755 "$INSTALL_DIR/$bin"
+log "已安装 upagt $VERSION 到 $INSTALL_DIR/$bin"
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *) log "提示:把 $INSTALL_DIR 加入 PATH" ;;

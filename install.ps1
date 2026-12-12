@@ -21,8 +21,9 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 Invoke-WebRequest "$base/$asset" -OutFile (Join-Path $tmp $asset)
 Invoke-WebRequest "$base/checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
 
-$line = (Select-String -Path (Join-Path $tmp "checksums.txt") -Pattern " $asset$").Line
-$expected = $line.Split(" ")[0].ToLower()
+$line = (Get-Content (Join-Path $tmp "checksums.txt") | Where-Object { ($_.Split()[-1] -replace '^\./','') -eq $asset } | Select-Object -First 1)
+if (-not $line) { throw "校验文件里没有 $asset" }
+$expected = ($line.Split()[0]).ToLower()
 $actual = (Get-FileHash (Join-Path $tmp $asset) -Algorithm SHA256).Hash.ToLower()
 if ($expected -ne $actual) { throw "sha256 不一致" }
 

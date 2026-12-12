@@ -1,0 +1,154 @@
+// Package agent holds the registry of upgradable agent CLIs.
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"runtime"
+
+	"github.com/fengzhi09/upagt/internal/manifest"
+	"github.com/fengzhi09/upagt/internal/ver"
+)
+
+// ErrNotInstalled reports that the agent is absent on this machine.
+var ErrNotInstalled = errors.New("未安装")
+
+// State is the comparison between the installed and the latest version.
+type State int
+
+const (
+	StateUnknown State = iota
+	StateNotInstalled
+	StateUpToDate
+	StateUpgradable
+	StateUnsupported
+)
+
+// String renders the state for the interface.
+func (s State) String() string {
+	switch s {
+	case StateNotInstalled:
+		return "未安装"
+	case StateUpToDate:
+		return "已是最新"
+	case StateUpgradable:
+		return "可升级"
+	case StateUnsupported:
+		return "不支持"
+	default:
+		return "查询失败"
+	}
+}
+
+// Opts carries per-run options.
+type Opts struct {
+	GHProxy  string
+	DryRun   bool
+	Manifest *manifest.Manifest
+	Out      io.Writer
+}
+
+// Agent describes one upgradable CLI.
+type Agent struct {
+	Name    string
+	Desc    string
+	Current func(ctx context.Context) (string, error)
+	Latest  func(ctx context.Context, o Opts) (string, error)
+	Upgrade func(ctx context.Context, o Opts) error
+	// Compare overrides the default semantic-version comparison, for agents
+	// such as git checkouts whose version is a commit hash.
+	Compare func(cur, latest string) State
+}
+
+// All is the registry, ordered by name.
+var All = []Agent{claudeAgent, codexAgent, comfyuiAgent, dshAgent, kimiAgent, mcodeAgent, orcaAgent, zcodeAgent}
+
+// Lookup finds an agent by its command-line name.
+func Lookup(name string) (Agent, bool) {
+	for _, a := range All {
+		if a.Name == name {
+			return a, true
+		}
+	}
+	return Agent{}, false
+}
+
+// Platform is the manifest spelling of the running platform.
+func Platform() string {
+	return manifest.Platform(runtime.GOOS, runtime.GOARCH)
+}
+
+// Supported reports whether the manifest allows this agent on this platform.
+// An agent the manifest says nothing about is treated as supported.
+func (a Agent) Supported(o Opts) bool {
+	ok, _ := o.Manifest.Supports(a.Name, Platform())
+	return ok
+}
+
+// UpgradeChecked runs the upgrade unless the manifest rules the platform out.
+func (a Agent) UpgradeChecked(ctx context.Context, o Opts) error {
+	if !a.Supported(o) {
+		return fmt.Errorf("%s 不支持当前平台 %s", a.Name, Platform())
+	}
+	return a.Upgrade(ctx, o)
+}
+
+// Evaluate probes the installed and the latest version and compares them. An
+// agent the manifest does not support on this platform short-circuits to
+// StateUnsupported without touching the network.
+func Evaluate(ctx context.Context, a Agent, o Opts) (cur, latest string, st State, err error) {
+	if !a.Supported(o) {
+		return "", "", StateUnsupported, nil
+	}
+	cur, curErr := a.Current(ctx)
+	latest, latErr := a.Latest(ctx, o)
+	cur, latest = ver.Normalize(cur), ver.Normalize(latest)
+	if errors.Is(curErr, ErrNotInstalled) {
+		return "", latest, StateNotInstalled, nil
+	}
+	if curErr != nil {
+		return "", latest, StateUnknown, curErr
+	}
+	if latErr != nil {
+		return cur, "", StateUnknown, latErr
+	}
+	if a.Compare != nil {
+		return cur, latest, a.Compare(cur, latest), nil
+	}
+	return cur, latest, semverState(cur, latest), nil
+}
+
+func semverState(cur, latest string) State {
+	cmp, ok := ver.CompareStrings(cur, latest)
+	if !ok {
+		return StateUnknown
+	}
+	if cmp < 0 {
+		return StateUpgradable
+	}
+	return StateUpToDate
+}
+
+func manifestVersion(o Opts, name string) (string, bool) {
+	if o.Manifest == nil {
+		return "", false
+	}
+	e, ok := o.Manifest.Agents[name]
+	if !ok || e.Version == "" {
+		return "", false
+	}
+	return e.Version, true
+}
+
+func manifestURL(o Opts, name string) (string, bool) {
+	if o.Manifest == nil {
+		return "", false
+	}
+	e, ok := o.Manifest.Agents[name]
+	if !ok || e.URL == "" {
+		return "", false
+	}
+	return e.URL, true
+}

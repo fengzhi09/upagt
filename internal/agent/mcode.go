@@ -1,0 +1,29 @@
+package agent
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+)
+
+var mcodeAgent = Agent{
+	Name:    "mcode",
+	Desc:    "MiniMax Code(官方 install.sh / mcode update)",
+	Current: binaryVersion("mcode"),
+	Latest: func(ctx context.Context, o Opts) (string, error) {
+		if v, ok := manifestVersion(o, "mcode"); ok {
+			return v, nil
+		}
+		return npmLatest(ctx, "@minimax-ai/code")
+	},
+	Upgrade: func(ctx context.Context, o Opts) error {
+		if !have("mcode") {
+			if runtime.GOOS == "windows" {
+				return fmt.Errorf("Windows 上请用官方安装包安装 mcode")
+			}
+			return runShell(ctx, o, "curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash")
+		}
+		fmt.Fprintln(o.Out, "提示:更新会替换正在运行的 mcode 运行时。")
+		return run(ctx, o, "mcode", "update")
+	},
+}

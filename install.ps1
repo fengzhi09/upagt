@@ -1,0 +1,32 @@
+# upagt Windows 安装脚本
+#   irm https://raw.githubusercontent.com/fengzhi09/upagt/main/install.ps1 | iex
+$ErrorActionPreference = "Stop"
+
+$repo = if ($env:UPAGT_REPO) { $env:UPAGT_REPO } else { "fengzhi09/upagt" }
+$installDir = if ($env:INSTALL_DIR) { $env:INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "upagt\bin" }
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
+
+$version = $env:UPAGT_VERSION
+if (-not $version) {
+  $rel = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest"
+  $version = $rel.tag_name
+}
+$version = $version.TrimStart("v")
+
+$asset = "upagt_$($version)_windows_$($arch).zip"
+$base = if ($env:UPAGT_BASE) { $env:UPAGT_BASE } else { "https://github.com/$repo/releases/download/v$version" }
+
+$tmp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $tmp | Out-Null
+Invoke-WebRequest "$base/$asset" -OutFile (Join-Path $tmp $asset)
+Invoke-WebRequest "$base/checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
+
+$line = (Select-String -Path (Join-Path $tmp "checksums.txt") -Pattern " $asset$").Line
+$expected = $line.Split(" ")[0].ToLower()
+$actual = (Get-FileHash (Join-Path $tmp $asset) -Algorithm SHA256).Hash.ToLower()
+if ($expected -ne $actual) { throw "sha256 不一致" }
+
+Expand-Archive (Join-Path $tmp $asset) -DestinationPath $tmp -Force
+New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+Copy-Item (Join-Path $tmp "upagt.exe") (Join-Path $installDir "upagt.exe") -Force
+Write-Host "已安装 upagt $version 到 $installDir\upagt.exe"

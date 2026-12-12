@@ -1,0 +1,246 @@
+// Command upagt shows and upgrades the AI agent CLIs installed on this machine.
+package main
+
+import (
+	"context"
+	_ "embed"
+	"fmt"
+	"os"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/fengzhi09/upagt/internal/agent"
+	"github.com/fengzhi09/upagt/internal/manifest"
+	"github.com/fengzhi09/upagt/internal/tui"
+)
+
+//go:embed agents.json
+var embeddedAgents []byte
+
+var version = "dev"
+
+const defaultGHProxy = "https://ghfast.top/"
+
+const usage = `upagt — 查看并升级本机的 AI Agent CLI
+
+用法:
+  upagt                      进入交互界面,空格勾选要升级的 agent
+  upagt all                  升级全部 agent
+  upagt <name> [<name>...]   升级指定 agent
+  upagt status [name...]     非交互表格:当前版本、最新版本、状态
+  upagt --help               显示本帮助
+
+参数:
+  --dry-run              只打印将要执行的命令
+  --gh-proxy[=URL]       给 GitHub 下载链接加前缀,默认 https://ghfast.top/
+  --manifest <URL|文件>  指定清单,覆盖平台支持、最新版本与下载地址
+  --version              显示 upagt 版本
+
+可用 agent:
+  claude  codex  comfyui  dsh  kimi  mcode  orca  zcode
+
+清单:
+  平台支持与可选的版本覆盖来自 agents.json。默认依次尝试
+  GitHub raw、Gitee raw,都不可达时用内置默认。
+  环境变量 UPAGT_MANIFEST 等价于 --manifest;
+  UPAGT_MANIFEST_URLS 用逗号分隔,可改默认来源列表。
+
+示例:
+  upagt
+  upagt kimi codex
+  upagt orca --gh-proxy
+  upagt --dry-run all
+`
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	opts := agent.Opts{Out: os.Stdout}
+	var names []string
+	all := false
+	status := false
+	manifestSrc := os.Getenv("UPAGT_MANIFEST")
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-h" || a == "--help":
+			fmt.Print(usage)
+			return 0
+		case a == "--version":
+			fmt.Println(version)
+			return 0
+		case a == "--dry-run":
+			opts.DryRun = true
+		case a == "--gh-proxy":
+			if i+1 < len(args) && isURL(args[i+1]) {
+				i++
+				opts.GHProxy = args[i]
+			} else {
+				opts.GHProxy = defaultGHProxy
+			}
+		case strings.HasPrefix(a, "--gh-proxy="):
+			opts.GHProxy = strings.TrimPrefix(a, "--gh-proxy=")
+		case a == "--manifest" || strings.HasPrefix(a, "--manifest="):
+			if a == "--manifest" {
+				if i+1 >= len(args) {
+					fmt.Fprintln(os.Stderr, "--manifest 需要一个 URL 或文件路径")
+					return 2
+				}
+				i++
+				manifestSrc = args[i]
+			} else {
+				manifestSrc = strings.TrimPrefix(a, "--manifest=")
+			}
+		case a == "status":
+			if !status && len(names) == 0 && !all {
+				status = true
+			} else {
+				names = append(names, a)
+			}
+		case a == "all":
+			all = true
+		case strings.HasPrefix(a, "-"):
+			fmt.Fprintf(os.Stderr, "未知参数: %s\n运行 upagt --help 查看用法。\n", a)
+			return 2
+		default:
+			names = append(names, a)
+		}
+	}
+
+	m, err := loadManifest(context.Background(), manifestSrc)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取清单失败:", err)
+		return 1
+	}
+	opts.Manifest = m
+
+	if status {
+		return showStatus(names, all, opts)
+	}
+	if all {
+		names = names[:0]
+		for _, a := range agent.All {
+			names = append(names, a.Name)
+		}
+	}
+	if len(names) == 0 {
+		return runTUI(opts)
+	}
+	return upgrade(names, opts)
+}
+
+// loadManifest resolves the manifest: an explicit source wins, otherwise the
+// default sources are tried in order over the embedded copy.
+func loadManifest(ctx context.Context, explicit string) (*manifest.Manifest, error) {
+	base, err := manifest.Parse(embeddedAgents)
+	if err != nil {
+		base = &manifest.Manifest{Agents: map[string]manifest.Entry{}}
+	}
+	base.Source = "内置默认"
+	if explicit != "" {
+		m, err := manifest.Load(ctx, explicit)
+		if err != nil {
+			return nil, err
+		}
+		return manifest.Merge(base, m), nil
+	}
+	sources := manifest.DefaultSources
+	if env := os.Getenv("UPAGT_MANIFEST_URLS"); env != "" {
+		sources = nil
+		for _, s := range strings.Split(env, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				sources = append(sources, s)
+			}
+		}
+	}
+	return manifest.Fetch(ctx, sources, base), nil
+}
+
+func isURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func showStatus(names []string, all bool, opts agent.Opts) int {
+	agents := agent.All
+	if !all && len(names) > 0 {
+		agents = nil
+		for _, n := range names {
+			a, ok := agent.Lookup(n)
+			if !ok {
+				unknown(n)
+				return 2
+			}
+			agents = append(agents, a)
+		}
+	}
+	fmt.Printf("清单: %s\n", opts.Manifest.Source)
+	fmt.Printf("%-10s %-18s %-18s %s\n", "NAME", "当前版本", "最新版本", "状态")
+	for _, a := range agents {
+		cur, latest, st, err := agent.Evaluate(context.Background(), a, opts)
+		if err != nil {
+			fmt.Printf("%-10s %-18s %-18s %s (%v)\n", a.Name, orDash(cur), orDash(latest), st, err)
+			continue
+		}
+		fmt.Printf("%-10s %-18s %-18s %s\n", a.Name, orDash(cur), orDash(latest), st)
+	}
+	return 0
+}
+
+func upgrade(names []string, opts agent.Opts) int {
+	agents := make([]agent.Agent, 0, len(names))
+	for _, n := range names {
+		a, ok := agent.Lookup(n)
+		if !ok {
+			unknown(n)
+			return 2
+		}
+		agents = append(agents, a)
+	}
+	ctx := context.Background()
+	failed := 0
+	for _, a := range agents {
+		fmt.Printf("\n=== %s ===\n", a.Name)
+		cur, latest, st, err := agent.Evaluate(ctx, a, opts)
+		if err != nil {
+			fmt.Printf("版本查询失败: %v\n", err)
+		} else {
+			fmt.Printf("%s → %s (%s)\n", orDash(cur), orDash(latest), st)
+		}
+		if err := a.UpgradeChecked(ctx, opts); err != nil {
+			fmt.Printf("✗ %s 失败: %v\n", a.Name, err)
+			failed++
+			continue
+		}
+		fmt.Printf("✓ %s 完成\n", a.Name)
+	}
+	if failed > 0 {
+		fmt.Printf("\n%d 个 agent 失败。\n", failed)
+		return 1
+	}
+	fmt.Println("\n完成。")
+	return 0
+}
+
+func unknown(name string) {
+	fmt.Fprintf(os.Stderr, "未知 agent: %s\n运行 upagt --help 查看可用项。\n", name)
+}
+
+func runTUI(opts agent.Opts) int {
+	p := tea.NewProgram(tui.New(agent.All, opts))
+	if _, err := p.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "界面运行失败:", err)
+		return 1
+	}
+	return 0
+}

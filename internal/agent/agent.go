@@ -63,7 +63,7 @@ type Agent struct {
 }
 
 // All is the registry, ordered by name.
-var All = []Agent{claudeAgent, codexAgent, comfyuiAgent, dshAgent, kimiAgent, mcodeAgent, orcaAgent, zcodeAgent}
+var All = []Agent{claudeAgent, codexAgent, comfyuiAgent, dshAgent, kimiAgent, mcodeAgent, orcaAgent, piAgent, zcodeAgent}
 
 // Lookup finds an agent by its command-line name.
 func Lookup(name string) (Agent, bool) {

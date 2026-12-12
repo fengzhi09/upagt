@@ -144,7 +144,7 @@ func TestProxiedOnlyForGitHubDownloads(t *testing.T) {
 }
 
 func TestRegistryIsSortedAndComplete(t *testing.T) {
-	want := []string{"claude", "codex", "comfyui", "dsh", "kimi", "mcode", "orca", "zcode"}
+	want := []string{"claude", "codex", "comfyui", "dsh", "kimi", "mcode", "orca", "pi", "zcode"}
 	if len(All) != len(want) {
 		t.Fatalf("注册表有 %d 个 agent,应为 %d 个", len(All), len(want))
 	}

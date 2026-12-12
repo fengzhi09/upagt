@@ -111,6 +111,7 @@ upagt --help              帮助
 | kimi | `kimi --version` → `2.9.0` | npm `@moonshot-ai/kimi-code` | `sudo npm install -g @moonshot-ai/kimi-code@latest` |
 | mcode | `mcode --version` → `0.8.2` | npm `@minimax-ai/code` | `mcode update`;未安装时走官方安装脚本。执行前打印提示:更新会替换正在运行的 mcode 运行时 |
 | orca | Linux `dpkg-query -W -f='${Version}' orca-ide` | `https://api.github.com/repos/stablyai/orca/releases/latest` 的 `tag_name` 与 assets 的 `browser_download_url`;API 不可用或被限流时用 `git ls-remote --tags --refs` 取最新 tag,再按资产命名规则拼下载地址 | 下载对应平台安装包(下载链接加 `--gh-proxy` 前缀)并安装;`pgrep` 命中时提示装完要重启应用 |
+| pi | `pi --version` → `1.10.0` | npm `@earendil-works/pi-coding-agent` | 按安装形态分派,见下方说明 |
 | zcode | Linux `dpkg-query -W -f='${Version}' zcode` → `4.2.0-11320` | GET `https://zcode.z.ai/en`(带浏览器 UA),按平台正则取语义版本最大者 | 下载 `https://cdn-zcode.z.ai/zcode/electron/releases/<v>/<dir>-<arch>/ZCode-<v>-<suffix>.<ext>` 并安装 |
 
 说明:
@@ -119,6 +120,14 @@ upagt --help              帮助
 - ZCode 没有 JSON 版本接口,只能解析官网页面;清单的 `version` 与 `url` 是它的兜底。
 - ZCode 在 Linux 上只匹配 `.deb`,所以"最新版本"是带 deb 的最新版本;某版若只发 AppImage,会被跳过。
 - ComfyUI 用 `ls-remote`,因为 `api.github.com` 的 commits 接口返回 301。
+- pi 的升级命令按安装形态选,只认能确定的布局,认不出就不猜。
+- pi 托管:从可执行文件所在目录和解析软链后的目录各自向上最多查 6 个目录,找 `install/managed-install.json` 或 `managed-install.json`,命中即官方托管安装,走 `pi update`。跟随软链是为了让多套一层软链的托管安装也判对;查到 6 层是为了让官方 release 目录里的 `.bin` 入口也能命中标记。
+- pi 的 npm 安装:解析软链后路径里 `node_modules` 后面必须紧跟 `@earendil-works/pi-coding-agent`,否则判为 other(不去升级别人的同名 pi 包)。`node_modules` 的父目录叫 `lib` 时是 POSIX 全局,前缀取它的上一级,用 `npm install -g --prefix <前缀>`;入口在 `<前缀>/node_modules/.bin` 时是本地前缀,用不带 `-g` 的 `npm install --prefix <前缀>`。
+- pi 的 sudo 策略:只有全局安装的前缀不可写时才加 `sudo`;本地前缀永远不加 `sudo`,不可写时直接报错,因为本地前缀是用户的项目目录,用 sudo 会在里面生成 root 属主的 `node_modules`。
+- pi 的 Windows 全局:入口所在目录里有 `node_modules/@earendil-works/pi-coding-agent` 时判为全局,前缀是该目录,用 `-g`。真实 Windows 上 npm 生成的是 `.cmd` 文本垫片而不是软链,所以这条不能靠解析软链命中。
+- pi 认不出布局时先打印提示再试 `pi update`;未安装时走 `https://pi.dev/install.sh`,Windows 用 `install.ps1`。`--dry-run` 不做可写性探测。
+- pi 的已知限制:Windows 上的本地前缀形态识别不了(npm 生成的是 `.cmd` 文本垫片,解析不到 `node_modules`),会落到提示加 `pi update` 并失败;托管安装不在 `PATH` 上时会被当成未安装。
+- pi 的实测依据:npm 安装上 `pi update` 报 `pi cannot self-update this installation`;本地前缀形态用 `-g --prefix` 会装出第二个 pi 且旧入口不升级;入口在 `<前缀>/tools/pi` 这类不叫 `bin` 的目录时,按入口位置取前缀会算成 `<前缀>/lib`,原入口永远不升级。
 - npm registry JSON 的形状是 `{"version":"0.177.3", ...}`。
 - GitHub releases JSON 的形状是 `{"tag_name":"v1.4.306","assets":[{"browser_download_url":"..."}]}`。
 

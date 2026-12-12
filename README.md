@@ -66,15 +66,28 @@ upagt --dry-run all
 | kimi | `kimi --version` | npm `@moonshot-ai/kimi-code` | `npm install -g @moonshot-ai/kimi-code@latest` |
 | mcode | `mcode --version` | npm `@minimax-ai/code` | `mcode update` |
 | orca | dpkg / Info.plist / 注册表 | GitHub Releases API | 下载对应平台安装包并安装 |
+| pi | `pi --version` | npm `@earendil-works/pi-coding-agent` | 按安装形态分派:托管安装 `pi update`;npm 安装 `npm install [-g] --prefix <前缀> @earendil-works/pi-coding-agent@latest`;未安装走官方安装脚本 |
 | zcode | dpkg / Info.plist / 注册表 | 官网下载页 | 下载对应平台安装包并安装 |
 
 npm 类 agent 在 Linux 与 macOS 上带 `sudo`,在 Windows 上用 `cmd /c npm` 且不加 sudo。
+
+pi 的升级命令按安装形态选,只认能确定的布局,认不出就不猜:
+
+- 可执行文件所在目录与解析软链后的目录,各自向上最多 6 层有 `install/managed-install.json` 或 `managed-install.json`:官方托管安装,走 `pi update`。
+- 解析软链后路径里 `node_modules` 后面紧跟 `@earendil-works/pi-coding-agent`:npm 安装。`node_modules` 的父目录叫 `lib` 是 POSIX 全局,前缀取它的上一级,命令带 `-g`;入口在 `<前缀>/node_modules/.bin` 是本地前缀,命令不带 `-g`。
+- Windows 上入口所在目录里有 `node_modules/@earendil-works/pi-coding-agent`:全局安装,前缀是该目录,命令带 `-g`。
+- 其余情况(包括别人的同名 pi 包)先打印提示再试 `pi update`。
+- 未安装时走 `https://pi.dev/install.sh`,Windows 用 `install.ps1`。
+
+只有全局安装的前缀不可写时才加 `sudo`。本地前缀永远不加 `sudo`,不可写时直接报错,避免在项目目录里生成 root 属主的文件。`--dry-run` 不探测可写性,全局安装会提示可能改用 `sudo`。
+
+pi 的 `sudo` 规则与其它 npm 类 agent 不同:其它 agent 一律带 `sudo`,pi 只在全局前缀不可写时带。
 
 ## 平台支持
 
 平台矩阵的唯一权威来源是仓库里的 `agents.json`。某个 agent 不支持当前平台时,`status` 与交互界面都显示"不支持",并且不联网查询、不执行升级。
 
-目前 8 个 agent 在六个平台(linux、darwin、windows 各 amd64 与 arm64)都有对应产物;Orca 与 ZCode 的 12 个下载地址已逐一验证可下载。收窄支持范围不需要改代码,改 `agents.json` 即可。
+目前 9 个 agent 在六个平台(linux、darwin、windows 各 amd64 与 arm64)都有对应产物;Orca 与 ZCode 的 12 个下载地址已逐一验证可下载。收窄支持范围不需要改代码,改 `agents.json` 即可。
 
 ## agents.json
 
@@ -124,11 +137,21 @@ scripts/release.sh v0.1.0
 - `--help`、`status`、四个 `--dry-run` 组合。
 - 交互界面在 pty 下空格勾选、`q` 退出。
 - 清单声明不支持时返回"不支持"且不联网。
+- pi 的三条升级路径在沙箱安装上用 `--dry-run` 验证:官方托管安装、npm 本地前缀安装、未安装。npm 全局形态与 Windows 分支由单元测试覆盖。
 
 未验证:
 
 - Windows 与 macOS 上的实际安装路径:NSIS 静默安装、dmg 挂载拷贝、注册表与 Info.plist 读版本。
 - 任何真实升级动作,本机只跑过 `--dry-run`。
+- pi 在 Windows 上的 npm 分支与 `install.ps1` 分支只经过编译与单元测试。
+
+已知限制:
+
+- pi 的托管安装如果不在 `PATH` 上,会被当成未安装并走官方安装脚本。
+- Windows 上的本地前缀形态(`<项目>/node_modules/.bin/pi.cmd`)识别不了,会落到提示加 `pi update`,而 npm 安装的 pi 不支持自更新,升级会失败。
+- 软链直接指向托管安装 release 里的 `cli.js` 时,离标记超过 6 层,会落到提示加 `pi update`;命令本身正确,不会破坏安装。
+- 从托管安装 release 的 `.bin` 直接启动(不经官方 launcher)时,`pi update` 自身会因为缺少 `PI_MANAGED_INSTALL_ROOT` 而失败;不会覆盖官方目录,但升级不会发生。
+- 祖先目录里任意名为 `managed-install.json` 的文件都会被当成托管标记,项目里恰好有这个文件时会误判。
 
 ## License
 

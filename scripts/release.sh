@@ -47,7 +47,7 @@ if [ -n "${GITEE_TOKEN:-}" ]; then
     "$GITEE_TOKEN" "$tag" "$tag" "$version")
   rel=$(curl -fsSL -X POST -H "Content-Type: application/json" -d "$body" \
     "https://gitee.com/api/v5/repos/$gitee_repo/releases")
-  id=$(printf '%s' "$rel" | sed -n 's/.*"id": *\([0-9]*\).*/\1/p' | head -1)
+  id=$(printf '%s' "$rel" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
   [ -n "$id" ] || { echo "Gitee 创建 release 失败" >&2; exit 1; }
   for f in "$dist"/*.tar.gz "$dist"/*.zip "$dist/checksums.txt"; do
     curl -fsSL -X POST -F "access_token=$GITEE_TOKEN" -F "file=@$f" \

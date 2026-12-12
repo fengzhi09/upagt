@@ -116,7 +116,7 @@ func parseArgs(args []string) (options, error) {
 			o.names = append(o.names, a)
 		}
 	}
-	if o.all && len(o.names) > 0 && !o.status {
+	if o.all && len(o.names) > 0 {
 		return o, fmt.Errorf("all 不能与具体 agent 同时使用: %s", strings.Join(o.names, " "))
 	}
 	return o, nil
@@ -253,6 +253,10 @@ func upgrade(names []string, opts agent.Opts) int {
 		if err := a.UpgradeChecked(ctx, opts); err != nil {
 			fmt.Printf("✗ %s 失败: %v\n", a.Name, err)
 			failed++
+			continue
+		}
+		if opts.DryRun {
+			fmt.Printf("· %s 演练结束,未执行任何命令\n", a.Name)
 			continue
 		}
 		fmt.Printf("✓ %s 完成\n", a.Name)

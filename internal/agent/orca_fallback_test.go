@@ -31,6 +31,17 @@ func TestOrcaAssetURLPerPlatform(t *testing.T) {
 	}
 }
 
+func TestOrcaLatestTagFromSkipsPrereleases(t *testing.T) {
+	out := strings.Join([]string{
+		"aaa\trefs/tags/v1.4.306",
+		"bbb\trefs/tags/v1.5.0-rc.1",
+	}, "\n")
+	tag, err := orcaLatestTagFrom(out)
+	if err != nil || tag != "v1.4.306" {
+		t.Fatalf("tag = %q, %v;应跳过预发布", tag, err)
+	}
+}
+
 func TestOrcaLatestTagFrom(t *testing.T) {
 	out := strings.Join([]string{
 		"aaa	refs/tags/v1.4.304",

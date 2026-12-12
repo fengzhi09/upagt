@@ -167,6 +167,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case upgradeMsg:
 		line := fmt.Sprintf("✓ %s 完成", msg.name)
+		if m.opts.DryRun {
+			line = fmt.Sprintf("· %s 演练结束,未执行", msg.name)
+		}
 		if msg.err != nil {
 			line = fmt.Sprintf("✗ %s 失败: %v", msg.name, msg.err)
 		}

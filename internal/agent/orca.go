@@ -96,8 +96,9 @@ func orcaAssetURL(tag, goos, goarch string) (string, error) {
 	return "https://github.com/stablyai/orca/releases/download/" + tag + "/" + name, nil
 }
 
-// orcaLatestTagFrom picks the newest version tag out of git ls-remote output.
-// Tags that are not versions are ignored.
+// orcaLatestTagFrom picks the newest stable version tag out of git ls-remote
+// output. Tags that are not versions and prereleases are ignored, which
+// matches what the GitHub API reports as the latest release.
 func orcaLatestTagFrom(out string) (string, error) {
 	best := ""
 	for _, line := range strings.Split(out, "\n") {
@@ -113,7 +114,8 @@ func orcaLatestTagFrom(out string) (string, error) {
 		if tag == "" || strings.HasSuffix(tag, "^{}") {
 			continue
 		}
-		if _, ok := ver.Parse(tag); !ok {
+		v, ok := ver.Parse(tag)
+		if !ok || v.Pre != "" {
 			continue
 		}
 		if best == "" {
@@ -131,6 +133,9 @@ func orcaLatestTagFrom(out string) (string, error) {
 }
 
 func orcaLatestTag(ctx context.Context) (string, error) {
+	if !have("git") {
+		return "", errors.New("没有 git,GitHub API 不可用时无法查询 orca 版本")
+	}
 	out, err := output(ctx, "git", "ls-remote", "--tags", "--refs", orcaRepo)
 	if err != nil {
 		return "", err

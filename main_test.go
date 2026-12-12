@@ -25,6 +25,7 @@ func TestParseArgsTreatsStatusAndAllAsFlags(t *testing.T) {
 		{name: "names", args: []string{"kimi", "codex"}, names: []string{"kimi", "codex"}},
 		{name: "status with name", args: []string{"status", "kimi"}, status: true, names: []string{"kimi"}},
 		{name: "all with name is rejected", args: []string{"all", "codex"}, wantErr: true},
+		{name: "all status with name is rejected", args: []string{"all", "status", "codex"}, wantErr: true},
 		{name: "unknown flag", args: []string{"--nope"}, wantErr: true},
 		{name: "manifest without value", args: []string{"--manifest"}, wantErr: true},
 	}

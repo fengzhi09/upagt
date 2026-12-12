@@ -35,13 +35,14 @@ upagt                      进入交互界面,空格勾选要升级的 agent
 upagt all                  升级全部 agent
 upagt <name> [<name>...]   升级指定 agent
 upagt status [name...]     非交互表格:当前版本、最新版本、状态
+upagt all status           同上,status 与 all 都是标志位,顺序无关
 upagt --help               显示帮助
 ```
 
 | 参数 | 作用 |
 |---|---|
 | `--dry-run` | 只打印将要执行的命令 |
-| `--gh-proxy[=URL]` | 给 GitHub 下载链接加前缀,默认 `https://ghfast.top/` |
+| `--gh-proxy[=URL]` | 给 GitHub 下载链接加前缀,默认 `https://ghfast.top/`;只作用于 github.com 的下载地址,zcode 与 mcode 的 CDN 不受影响 |
 | `--manifest <URL 或文件>` | 指定清单,覆盖平台支持、最新版本与下载地址 |
 | `--version` | 显示 upagt 版本 |
 
@@ -92,11 +93,11 @@ npm 类 agent 在 Linux 与 macOS 上带 `sudo`,在 Windows 上用 `cmd /c npm` 
 }
 ```
 
-- `platforms`:支持的平台列表,写法 `os/arch`。别名容错:`x86_64` 与 `x64` 归一到 `amd64`,`arm_64` 与 `aarch64` 归一到 `arm64`,`macos`、`osx`、`mac` 归一到 `darwin`,`win*` 归一到 `windows`。省略或空列表表示不限制。
+- `platforms`:支持的平台列表,写法 `os/arch`。别名容错:`x86_64` 与 `x64` 归一到 `amd64`,`arm_64` 与 `aarch64` 归一到 `arm64`,`macos`、`osx`、`mac` 归一到 `darwin`,`win*` 归一到 `windows`。省略时沿用内置清单里的平台矩阵;内置清单里没有的 agent 省略则视为不限制。
 - `version`:可选,覆盖该 agent 的最新版本号。
 - `url`:可选,覆盖下载地址,deb、exe、dmg 类 agent 直接用它。
 
-加载顺序:`--manifest` 或 `UPAGT_MANIFEST` → GitHub raw → Gitee raw → 二进制内置默认。远程清单按 agent 覆盖内置条目;`UPAGT_MANIFEST_URLS` 可用逗号分隔改默认来源列表。GitHub 与 Gitee 两个仓库上的 `agents.json` 保持一致。
+加载顺序:`--manifest` 或 `UPAGT_MANIFEST` → GitHub raw → Gitee raw → 二进制内置默认。远程清单按字段覆盖内置条目,省略的字段沿用内置值;`UPAGT_MANIFEST_URLS` 可用逗号分隔改默认来源列表。GitHub 与 Gitee 两个仓库上的 `agents.json` 保持一致。
 
 ## 从源码构建
 

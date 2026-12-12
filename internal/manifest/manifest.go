@@ -98,8 +98,10 @@ func Fetch(ctx context.Context, sources []string, base *Manifest) *Manifest {
 	return base
 }
 
-// Merge returns base overlaid with over: an agent present in over replaces
-// the base entry, an agent absent from over keeps the base entry.
+// Merge returns base overlaid with over, field by field: a field over leaves
+// empty keeps the base value, so a remote entry that only overrides the
+// version cannot silently drop the built-in platform matrix. An agent absent
+// from over keeps the base entry.
 func Merge(base, over *Manifest) *Manifest {
 	out := &Manifest{Agents: map[string]Entry{}}
 	if base != nil {
@@ -110,6 +112,17 @@ func Merge(base, over *Manifest) *Manifest {
 	}
 	if over != nil {
 		for name, e := range over.Agents {
+			if b, ok := out.Agents[name]; ok {
+				if e.Version == "" {
+					e.Version = b.Version
+				}
+				if e.URL == "" {
+					e.URL = b.URL
+				}
+				if len(e.Platforms) == 0 {
+					e.Platforms = b.Platforms
+				}
+			}
 			out.Agents[name] = e
 		}
 		if over.Source != "" {

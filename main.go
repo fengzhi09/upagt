@@ -22,13 +22,32 @@ var version = "dev"
 
 const defaultGHProxy = "https://ghfast.top/"
 
-const usage = `upagt — 查看并升级本机的 AI Agent CLI
+// options is the parsed command line. status and all are flags, so their order
+// relative to agent names does not matter.
+type options struct {
+	names       []string
+	all         bool
+	status      bool
+	dryRun      bool
+	ghProxy     string
+	manifestSrc string
+	help        bool
+	version     bool
+}
+
+func usageText() string {
+	names := make([]string, 0, len(agent.All))
+	for _, a := range agent.All {
+		names = append(names, a.Name)
+	}
+	return fmt.Sprintf(`upagt — 查看并升级本机的 AI Agent CLI
 
 用法:
   upagt                      进入交互界面,空格勾选要升级的 agent
   upagt all                  升级全部 agent
   upagt <name> [<name>...]   升级指定 agent
   upagt status [name...]     非交互表格:当前版本、最新版本、状态
+  upagt all status           同上,status 与 all 都是标志位,顺序无关
   upagt --help               显示本帮助
 
 参数:
@@ -38,7 +57,7 @@ const usage = `upagt — 查看并升级本机的 AI Agent CLI
   --version              显示 upagt 版本
 
 可用 agent:
-  claude  codex  comfyui  dsh  kimi  mcode  orca  zcode
+  %s
 
 清单:
   平台支持与可选的版本覆盖来自 agents.json。默认依次尝试
@@ -51,78 +70,92 @@ const usage = `upagt — 查看并升级本机的 AI Agent CLI
   upagt kimi codex
   upagt orca --gh-proxy
   upagt --dry-run all
-`
+`, strings.Join(names, "  "))
+}
+
+// parseArgs turns the command line into options. Combining all with explicit
+// agent names is rejected: it is ambiguous, and silently upgrading everything
+// is the wrong reading.
+func parseArgs(args []string) (options, error) {
+	o := options{manifestSrc: os.Getenv("UPAGT_MANIFEST")}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-h" || a == "--help":
+			o.help = true
+		case a == "--version":
+			o.version = true
+		case a == "--dry-run":
+			o.dryRun = true
+		case a == "--gh-proxy":
+			if i+1 < len(args) && isURL(args[i+1]) {
+				i++
+				o.ghProxy = args[i]
+			} else {
+				o.ghProxy = defaultGHProxy
+			}
+		case strings.HasPrefix(a, "--gh-proxy="):
+			o.ghProxy = strings.TrimPrefix(a, "--gh-proxy=")
+		case a == "--manifest" || strings.HasPrefix(a, "--manifest="):
+			if a == "--manifest" {
+				if i+1 >= len(args) {
+					return o, fmt.Errorf("--manifest 需要一个 URL 或文件路径")
+				}
+				i++
+				o.manifestSrc = args[i]
+			} else {
+				o.manifestSrc = strings.TrimPrefix(a, "--manifest=")
+			}
+		case a == "status":
+			o.status = true
+		case a == "all":
+			o.all = true
+		case strings.HasPrefix(a, "-"):
+			return o, fmt.Errorf("未知参数: %s", a)
+		default:
+			o.names = append(o.names, a)
+		}
+	}
+	if o.all && len(o.names) > 0 && !o.status {
+		return o, fmt.Errorf("all 不能与具体 agent 同时使用: %s", strings.Join(o.names, " "))
+	}
+	return o, nil
+}
 
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
 func run(args []string) int {
-	opts := agent.Opts{Out: os.Stdout}
-	var names []string
-	all := false
-	status := false
-	manifestSrc := os.Getenv("UPAGT_MANIFEST")
-
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case a == "-h" || a == "--help":
-			fmt.Print(usage)
-			return 0
-		case a == "--version":
-			fmt.Println(version)
-			return 0
-		case a == "--dry-run":
-			opts.DryRun = true
-		case a == "--gh-proxy":
-			if i+1 < len(args) && isURL(args[i+1]) {
-				i++
-				opts.GHProxy = args[i]
-			} else {
-				opts.GHProxy = defaultGHProxy
-			}
-		case strings.HasPrefix(a, "--gh-proxy="):
-			opts.GHProxy = strings.TrimPrefix(a, "--gh-proxy=")
-		case a == "--manifest" || strings.HasPrefix(a, "--manifest="):
-			if a == "--manifest" {
-				if i+1 >= len(args) {
-					fmt.Fprintln(os.Stderr, "--manifest 需要一个 URL 或文件路径")
-					return 2
-				}
-				i++
-				manifestSrc = args[i]
-			} else {
-				manifestSrc = strings.TrimPrefix(a, "--manifest=")
-			}
-		case a == "status":
-			if !status && len(names) == 0 && !all {
-				status = true
-			} else {
-				names = append(names, a)
-			}
-		case a == "all":
-			all = true
-		case strings.HasPrefix(a, "-"):
-			fmt.Fprintf(os.Stderr, "未知参数: %s\n运行 upagt --help 查看用法。\n", a)
-			return 2
-		default:
-			names = append(names, a)
-		}
+	o, err := parseArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "运行 upagt --help 查看用法。")
+		return 2
+	}
+	if o.help {
+		fmt.Print(usageText())
+		return 0
+	}
+	if o.version {
+		fmt.Println(version)
+		return 0
 	}
 
-	m, err := loadManifest(context.Background(), manifestSrc)
+	opts := agent.Opts{Out: os.Stdout, DryRun: o.dryRun, GHProxy: o.ghProxy}
+	m, err := loadManifest(context.Background(), o.manifestSrc)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "读取清单失败:", err)
 		return 1
 	}
 	opts.Manifest = m
 
-	if status {
-		return showStatus(names, all, opts)
+	if o.status {
+		return showStatus(o.names, o.all, opts)
 	}
-	if all {
-		names = names[:0]
+	names := o.names
+	if o.all {
+		names = make([]string, 0, len(agent.All))
 		for _, a := range agent.All {
 			names = append(names, a.Name)
 		}

@@ -3,13 +3,17 @@
 $ErrorActionPreference = "Stop"
 
 $repo = if ($env:UPAGT_REPO) { $env:UPAGT_REPO } else { "fengzhi09/upagt" }
+$giteeRepo = if ($env:UPAGT_GITEE_REPO) { $env:UPAGT_GITEE_REPO } else { "fengzhi09/upagt" }
 $installDir = if ($env:INSTALL_DIR) { $env:INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "upagt\bin" }
 $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
 
 $version = $env:UPAGT_VERSION
 if (-not $version) {
-  $rel = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest"
-  $version = $rel.tag_name
+  try {
+    $version = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest").tag_name
+  } catch {
+    $version = (Invoke-RestMethod "https://gitee.com/api/v5/repos/$giteeRepo/releases/latest").tag_name
+  }
 }
 $version = $version.TrimStart("v")
 
@@ -18,8 +22,15 @@ $base = if ($env:UPAGT_BASE) { $env:UPAGT_BASE } else { "https://github.com/$rep
 
 $tmp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $tmp | Out-Null
-Invoke-WebRequest "$base/$asset" -OutFile (Join-Path $tmp $asset)
-Invoke-WebRequest "$base/checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
+try {
+  Invoke-WebRequest "$base/$asset" -OutFile (Join-Path $tmp $asset)
+  Invoke-WebRequest "$base/checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
+} catch {
+  if ($env:UPAGT_BASE) { throw }
+  $base = "https://gitee.com/$giteeRepo/releases/download/v$version"
+  Invoke-WebRequest "$base/$asset" -OutFile (Join-Path $tmp $asset)
+  Invoke-WebRequest "$base/checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
+}
 
 $line = (Get-Content (Join-Path $tmp "checksums.txt") | Where-Object { ($_.Split()[-1] -replace '^\./','') -eq $asset } | Select-Object -First 1)
 if (-not $line) { throw "校验文件里没有 $asset" }

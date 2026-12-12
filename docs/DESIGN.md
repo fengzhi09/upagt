@@ -84,6 +84,7 @@ upagt --help              帮助
 
 - 指定了 agent 名的非交互模式直接执行,不再询问;有失败时返回非零。
 - 未知的 agent 名报错并返回 2。
+- `status` 与 `all` 是标志位,与顺序无关,`upagt all status` 列出全部状态;`all` 与具体 agent 同时给出时报错并返回 2,避免静默全量升级。
 - 单个 agent 失败不中断其它 agent,结束时汇总。
 - 显式点名的 agent 即使"已是最新"也会执行一次升级动作,相当于重装修复;`all` 同理。
 
@@ -109,7 +110,7 @@ upagt --help              帮助
 | dsh | `dsh --version` → `0.2.2-rc.5` | npm `@deepseek-ai/dsh` | `sudo npm install -g @deepseek-ai/dsh@latest` |
 | kimi | `kimi --version` → `2.9.0` | npm `@moonshot-ai/kimi-code` | `sudo npm install -g @moonshot-ai/kimi-code@latest` |
 | mcode | `mcode --version` → `0.8.2` | npm `@minimax-ai/code` | `mcode update`;未安装时走官方安装脚本。执行前打印提示:更新会替换正在运行的 mcode 运行时 |
-| orca | Linux `dpkg-query -W -f='${Version}' orca-ide` | `https://api.github.com/repos/stablyai/orca/releases/latest` 的 `tag_name` 与 assets 的 `browser_download_url` | 下载对应平台安装包(下载链接加 `--gh-proxy` 前缀)并安装;`pgrep` 命中时提示装完要重启应用 |
+| orca | Linux `dpkg-query -W -f='${Version}' orca-ide` | `https://api.github.com/repos/stablyai/orca/releases/latest` 的 `tag_name` 与 assets 的 `browser_download_url`;API 不可用或被限流时用 `git ls-remote --tags --refs` 取最新 tag,再按资产命名规则拼下载地址 | 下载对应平台安装包(下载链接加 `--gh-proxy` 前缀)并安装;`pgrep` 命中时提示装完要重启应用 |
 | zcode | Linux `dpkg-query -W -f='${Version}' zcode` → `4.2.0-11320` | GET `https://zcode.z.ai/en`(带浏览器 UA),按平台正则取语义版本最大者 | 下载 `https://cdn-zcode.z.ai/zcode/electron/releases/<v>/<dir>-<arch>/ZCode-<v>-<suffix>.<ext>` 并安装 |
 
 说明:
@@ -173,7 +174,7 @@ comfyui 用短 sha,不相等即判为"可升级"(无法判断先后)。
 - `platforms` 决定该 agent 在当前平台是否受支持。
 - 加载顺序:`--manifest` 或 `UPAGT_MANIFEST` → `https://raw.githubusercontent.com/fengzhi09/upagt/main/agents.json` → `https://gitee.com/fengzhi09/upagt/raw/main/agents.json` → `go:embed` 内置默认。
 - 非 200 响应按失败处理并继续试下一个来源;全部失败时用内置默认,`status` 第一行会显示清单来源。
-- `Merge` 按 agent 覆盖:远程出现的 agent 整体替换内置条目,没出现的保留内置条目。
+- `Merge` 按字段覆盖:远程条目里为空的字段沿用内置值,所以只写 `version` 不会丢掉内置的平台矩阵;远程没出现的 agent 保留内置条目。
 - `UPAGT_MANIFEST_URLS` 用逗号分隔,可改默认来源列表。
 
 ## 交互界面

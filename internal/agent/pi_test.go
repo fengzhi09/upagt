@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -79,13 +80,30 @@ func assertNoUpagtTemp(t *testing.T, dir string) {
 	}
 }
 
+func writePiManagedMarker(t *testing.T, markerPath, entryPath string) {
+	t.Helper()
+	data, err := json.Marshal(struct {
+		Entrypoint struct {
+			Path string `json:"path"`
+		} `json:"entrypoint"`
+	}{
+		Entrypoint: struct {
+			Path string `json:"path"`
+		}{Path: entryPath},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, markerPath, string(data)+"\n", 0o644)
+}
+
 func makePiManaged(t *testing.T) (exe, binDir string) {
 	t.Helper()
 	root := evalTempDir(t)
 	binDir = filepath.Join(root, "bin")
 	exe = filepath.Join(binDir, "pi")
 	writeTestFile(t, exe, "#!/bin/sh\nexit 0\n", 0o755)
-	writeTestFile(t, filepath.Join(root, "install", "managed-install.json"), "{}\n", 0o644)
+	writePiManagedMarker(t, filepath.Join(root, "install", "managed-install.json"), exe)
 	return exe, binDir
 }
 
@@ -121,8 +139,8 @@ func TestPiInstallFor(t *testing.T) {
 	t.Run("managed", func(t *testing.T) {
 		exe, _ := makePiManaged(t)
 		got := piInstallFor(exe, "linux")
-		if got.Kind != piManaged || got.Prefix != "" || got.Global {
-			t.Fatalf("piInstallFor(%q, linux) = %+v, want managed with empty Prefix and Global=false", exe, got)
+		if got.Kind != piManaged || got.Entry != exe || got.Prefix != "" || got.Global {
+			t.Fatalf("piInstallFor(%q, linux) = %+v, want managed with Entry %q, empty Prefix and Global=false", exe, got, exe)
 		}
 	})
 
@@ -133,20 +151,56 @@ func TestPiInstallFor(t *testing.T) {
 		symlinkTestFile(t, target, exe)
 
 		got := piInstallFor(exe, "linux")
-		if got.Kind != piManaged || got.Prefix != "" || got.Global {
-			t.Fatalf("piInstallFor(%q, linux) = %+v, want managed with empty Prefix and Global=false", exe, got)
+		if got.Kind != piManaged || got.Entry != target || got.Prefix != "" || got.Global {
+			t.Fatalf("piInstallFor(%q, linux) = %+v, want managed with Entry %q, empty Prefix and Global=false", exe, got, target)
 		}
 	})
 
 	t.Run("managed release bin", func(t *testing.T) {
 		root := evalTempDir(t)
-		writeTestFile(t, filepath.Join(root, "install", "managed-install.json"), "{}\n", 0o644)
+		entry := filepath.Join(root, "bin", "pi")
+		writeTestFile(t, entry, "#!/bin/sh\nexit 0\n", 0o755)
+		writePiManagedMarker(t, filepath.Join(root, "install", "managed-install.json"), entry)
 		exe := filepath.Join(root, "install", "releases", "1.10.0", "node_modules", ".bin", "pi")
 		writeTestFile(t, exe, "#!/bin/sh\nexit 0\n", 0o755)
 
 		got := piInstallFor(exe, "linux")
-		if got.Kind != piManaged || got.Prefix != "" || got.Global {
-			t.Fatalf("piInstallFor(%q, linux) = %+v, want managed with empty Prefix and Global=false", exe, got)
+		if got.Kind != piManaged || got.Entry != entry || got.Prefix != "" || got.Global {
+			t.Fatalf("piInstallFor(%q, linux) = %+v, want managed with Entry %q, empty Prefix and Global=false", exe, got, entry)
+		}
+	})
+
+	t.Run("managed symlink to deep release cli.js", func(t *testing.T) {
+		root := evalTempDir(t)
+		entry := filepath.Join(root, "bin", "pi")
+		writeTestFile(t, entry, "#!/bin/sh\nexit 0\n", 0o755)
+		writePiManagedMarker(t, filepath.Join(root, "install", "managed-install.json"), entry)
+		cliJS := filepath.Join(root, "install", "releases", "1.10.0", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")
+		writeTestFile(t, cliJS, "#!/usr/bin/env node\n", 0o755)
+		otherDir := evalTempDir(t)
+		exe := filepath.Join(otherDir, "pi")
+		symlinkTestFile(t, cliJS, exe)
+
+		got := piInstallFor(exe, "linux")
+		if got.Kind != piManaged || got.Entry != entry || got.Prefix != "" || got.Global {
+			t.Fatalf("piInstallFor(%q, linux) = %+v, want managed with Entry %q, empty Prefix and Global=false", exe, got, entry)
+		}
+	})
+
+	t.Run("unrelated ancestor managed marker", func(t *testing.T) {
+		root := evalTempDir(t)
+		otherEntry := filepath.Join(root, "bin", "other-pi")
+		writeTestFile(t, otherEntry, "#!/bin/sh\nexit 0\n", 0o755)
+		writePiManagedMarker(t, filepath.Join(root, "install", "managed-install.json"), otherEntry)
+		exe := filepath.Join(root, "tools", "bin", "pi")
+		writeTestFile(t, exe, "#!/bin/sh\nexit 0\n", 0o755)
+
+		got := piInstallFor(exe, "linux")
+		if got.Kind == piManaged {
+			t.Fatalf("piInstallFor(%q, linux) = %+v, must not be managed for unrelated ancestor marker", exe, got)
+		}
+		if got.Kind != piOther || got.Entry != exe || got.Prefix != "" || got.Global {
+			t.Fatalf("piInstallFor(%q, linux) = %+v, want other with Entry %q", exe, got, exe)
 		}
 	})
 
@@ -313,19 +367,87 @@ func TestPiPrefixWritable(t *testing.T) {
 	}
 }
 
+func TestPiCurrent(t *testing.T) {
+	a, _ := Lookup("pi")
+
+	t.Run("managed outside PATH", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows 无法直接执行 #!/bin/sh 入口脚本")
+		}
+		emptyPath := t.TempDir()
+		home := evalTempDir(t)
+		t.Setenv("PATH", emptyPath)
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("PI_MANAGED_INSTALL_ROOT", "")
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+
+		entry := filepath.Join(home, ".pi", "agent", "bin", "pi")
+		writeTestFile(t, entry, "#!/bin/sh\necho 1.10.0\n", 0o755)
+		writePiManagedMarker(t, filepath.Join(home, ".pi", "agent", "install", "managed-install.json"), entry)
+
+		v, err := a.Current(context.Background())
+		if errors.Is(err, ErrNotInstalled) {
+			t.Fatalf("HOME 下存在托管安装时不应返回 ErrNotInstalled: %v", err)
+		}
+		if err != nil || v != "1.10.0" {
+			t.Fatalf("Current = %q, %v, want \"1.10.0\", nil", v, err)
+		}
+	})
+
+	t.Run("absent", func(t *testing.T) {
+		empty := t.TempDir()
+		t.Setenv("PATH", empty)
+		t.Setenv("HOME", empty)
+		t.Setenv("USERPROFILE", empty)
+		t.Setenv("PI_MANAGED_INSTALL_ROOT", "")
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+
+		v, err := a.Current(context.Background())
+		if !errors.Is(err, ErrNotInstalled) || v != "" {
+			t.Fatalf("Current = %q, %v, want \"\", ErrNotInstalled", v, err)
+		}
+	})
+}
+
 func TestPiUpgradeDryRun(t *testing.T) {
 	a, _ := Lookup("pi")
 
 	t.Run("managed", func(t *testing.T) {
-		_, binDir := makePiManaged(t)
+		exe, binDir := makePiManaged(t)
 		t.Setenv("PATH", binDir)
 		var buf bytes.Buffer
 		if err := a.Upgrade(context.Background(), Opts{DryRun: true, Out: &buf}); err != nil {
 			t.Fatal(err)
 		}
 		out := buf.String()
-		if !strings.Contains(out, "pi update") {
-			t.Fatalf("托管安装应运行 pi update:%s", out)
+		if !strings.Contains(out, exe+" update") || !strings.Contains(out, "pi update") {
+			t.Fatalf("托管安装应运行 %s update:%s", exe, out)
+		}
+		if strings.Contains(out, "提示:") {
+			t.Fatalf("托管安装不应输出提示:%s", out)
+		}
+	})
+
+	t.Run("managed release bin", func(t *testing.T) {
+		root := evalTempDir(t)
+		entry := filepath.Join(root, "bin", "pi")
+		writeTestFile(t, entry, "#!/bin/sh\nexit 0\n", 0o755)
+		writePiManagedMarker(t, filepath.Join(root, "install", "managed-install.json"), entry)
+		exe := filepath.Join(root, "install", "releases", "1.10.0", "node_modules", ".bin", "pi")
+		writeTestFile(t, exe, "#!/bin/sh\nexit 0\n", 0o755)
+
+		t.Setenv("PATH", filepath.Dir(exe))
+		var buf bytes.Buffer
+		if err := a.Upgrade(context.Background(), Opts{DryRun: true, Out: &buf}); err != nil {
+			t.Fatal(err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, entry+" update") {
+			t.Fatalf("从 release .bin 启动时应运行标记入口 %s update:%s", entry, out)
+		}
+		if strings.Contains(out, exe+" update") {
+			t.Fatalf("从 release .bin 启动时不应运行 release 内部入口 %s update:%s", exe, out)
 		}
 		if strings.Contains(out, "提示:") {
 			t.Fatalf("托管安装不应输出提示:%s", out)
@@ -417,6 +539,10 @@ func TestPiUpgradeDryRun(t *testing.T) {
 	t.Run("absent", func(t *testing.T) {
 		empty := t.TempDir()
 		t.Setenv("PATH", empty)
+		t.Setenv("HOME", empty)
+		t.Setenv("USERPROFILE", empty)
+		t.Setenv("PI_MANAGED_INSTALL_ROOT", "")
+		t.Setenv("PI_CODING_AGENT_DIR", "")
 		var buf bytes.Buffer
 		if err := a.Upgrade(context.Background(), Opts{DryRun: true, Out: &buf}); err != nil {
 			t.Fatal(err)
@@ -432,7 +558,8 @@ func TestPiUpgradeDryRun(t *testing.T) {
 
 	t.Run("other", func(t *testing.T) {
 		dir := evalTempDir(t)
-		writeTestFile(t, filepath.Join(dir, "pi"), "#!/bin/sh\nexit 0\n", 0o755)
+		exe := filepath.Join(dir, "pi")
+		writeTestFile(t, exe, "#!/bin/sh\nexit 0\n", 0o755)
 		t.Setenv("PATH", dir)
 		var buf bytes.Buffer
 		if err := a.Upgrade(context.Background(), Opts{DryRun: true, Out: &buf}); err != nil {
@@ -445,8 +572,8 @@ func TestPiUpgradeDryRun(t *testing.T) {
 			t.Fatalf("其它安装应先打印提示:%s", out)
 		}
 		afterHint := out[hintIdx+len(hint):]
-		if !strings.Contains(afterHint, "pi update") {
-			t.Fatalf("其它安装提示后应运行 pi update:%s", out)
+		if !strings.Contains(afterHint, exe+" update") || !strings.Contains(afterHint, "pi update") {
+			t.Fatalf("其它安装提示后应运行 %s update:%s", exe, out)
 		}
 	})
 }

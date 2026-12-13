@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -234,5 +235,43 @@ func TestInstallAssetDryRun(t *testing.T) {
 	}
 	if err := installAsset(ctx, o, "https://x/y.tar.gz"); err == nil {
 		t.Fatal("未知类型应报错")
+	}
+}
+
+func TestActionFor(t *testing.T) {
+	cases := []struct {
+		state    State
+		want     Action
+		wantText string
+	}{
+		{StateUnknown, ActionUnknown, "未知"},
+		{StateNotInstalled, ActionInstall, "新装"},
+		{StateUpToDate, ActionUpdate, "更新"},
+		{StateUpgradable, ActionUpdate, "更新"},
+		{StateUnsupported, ActionUnsupported, "不支持"},
+	}
+	for _, c := range cases {
+		got := ActionFor(c.state)
+		if got != c.want {
+			t.Errorf("ActionFor(%v) = %v, want %v", c.state, got, c.want)
+		}
+		if got.String() != c.wantText {
+			t.Errorf("ActionFor(%v).String() = %q, want %q", c.state, got.String(), c.wantText)
+		}
+	}
+}
+
+func TestMcodeNotInstalledDryRun(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("仅在 linux 验证未安装走 install.sh")
+	}
+	t.Setenv("PATH", t.TempDir())
+	var buf bytes.Buffer
+	o := Opts{DryRun: true, Out: &buf}
+	if err := mcodeAgent.Upgrade(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "https://filecdn.minimax.chat/public/install.sh") {
+		t.Fatalf("linux 未安装 mcode 应打印 install.sh,实际: %s", buf.String())
 	}
 }

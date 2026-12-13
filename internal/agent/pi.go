@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,8 +24,79 @@ const (
 
 type piInstall struct {
 	Kind   piInstallKind
+	Entry  string
 	Prefix string
 	Global bool
+}
+
+func piManagedRoot(markerPath string) (scope, entry string, ok bool) {
+	data, err := os.ReadFile(markerPath)
+	if err != nil {
+		return "", "", false
+	}
+	var m struct {
+		Entrypoint struct {
+			Path string `json:"path"`
+		} `json:"entrypoint"`
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return "", "", false
+	}
+	entry = strings.TrimSpace(m.Entrypoint.Path)
+	if entry == "" {
+		return "", "", false
+	}
+	entry = filepath.Clean(entry)
+	if !piFileExists(entry) {
+		return "", "", false
+	}
+	dir := filepath.Dir(filepath.Clean(markerPath))
+	if filepath.Base(dir) == "install" {
+		scope = dir
+	}
+	return scope, entry, true
+}
+
+func piUnder(path, scope string) bool {
+	if scope == "" {
+		return false
+	}
+	path = filepath.Clean(path)
+	scope = filepath.Clean(scope)
+	if path == scope {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(scope, sep) {
+		return strings.HasPrefix(path, scope)
+	}
+	return strings.HasPrefix(path, scope+sep)
+}
+
+func piFindManaged(start, exe, resolved string) (string, bool) {
+	cleanExe := filepath.Clean(exe)
+	cleanResolved := filepath.Clean(resolved)
+	cur := start
+	for {
+		for _, marker := range []string{
+			filepath.Join(cur, "install", "managed-install.json"),
+			filepath.Join(cur, "managed-install.json"),
+		} {
+			scope, entry, ok := piManagedRoot(marker)
+			if !ok {
+				continue
+			}
+			if cleanExe == entry || cleanResolved == entry || (scope != "" && piUnder(cleanResolved, scope)) {
+				return entry, true
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return "", false
 }
 
 func piInstallFor(exe, goos string) piInstall {
@@ -39,23 +111,28 @@ func piInstallFor(exe, goos string) piInstall {
 
 	entryDir := filepath.Dir(exe)
 	resolvedDir := filepath.Dir(resolved)
-	if piHasManagedMarker(entryDir) || (resolvedDir != entryDir && piHasManagedMarker(resolvedDir)) {
-		return piInstall{Kind: piManaged}
+	if entry, ok := piFindManaged(entryDir, exe, resolved); ok {
+		return piInstall{Kind: piManaged, Entry: entry}
+	}
+	if resolvedDir != entryDir {
+		if entry, ok := piFindManaged(resolvedDir, exe, resolved); ok {
+			return piInstall{Kind: piManaged, Entry: entry}
+		}
 	}
 
 	if goos == "windows" && piDirExists(filepath.Join(entryDir, "node_modules", filepath.FromSlash(piPkg))) {
-		return piInstall{Kind: piNPM, Prefix: entryDir, Global: true}
+		return piInstall{Kind: piNPM, Entry: exe, Prefix: entryDir, Global: true}
 	}
 
 	sep := string(filepath.Separator)
 	marker := sep + "node_modules" + sep
 	idx := strings.LastIndex(resolved, marker)
 	if idx <= 0 {
-		return piInstall{Kind: piOther}
+		return piInstall{Kind: piOther, Entry: exe}
 	}
 	pkgPrefix := filepath.FromSlash(piPkg) + sep
 	if !strings.HasPrefix(resolved[idx+len(marker):], pkgPrefix) {
-		return piInstall{Kind: piOther}
+		return piInstall{Kind: piOther, Entry: exe}
 	}
 
 	base := resolved[:idx]
@@ -65,30 +142,40 @@ func piInstallFor(exe, goos string) piInstall {
 	}
 	switch {
 	case filepath.Base(base) == "lib":
-		return piInstall{Kind: piNPM, Prefix: filepath.Dir(base), Global: true}
+		return piInstall{Kind: piNPM, Entry: exe, Prefix: filepath.Dir(base), Global: true}
 	case goos == "windows" && realEntryDir == base:
-		return piInstall{Kind: piNPM, Prefix: base, Global: true}
+		return piInstall{Kind: piNPM, Entry: exe, Prefix: base, Global: true}
 	case realEntryDir == filepath.Join(base, "node_modules", ".bin"):
-		return piInstall{Kind: piNPM, Prefix: base, Global: false}
+		return piInstall{Kind: piNPM, Entry: exe, Prefix: base, Global: false}
 	default:
-		return piInstall{Kind: piOther}
+		return piInstall{Kind: piOther, Entry: exe}
 	}
 }
 
-func piHasManagedMarker(start string) bool {
-	cur := start
-	for range 6 {
-		if piFileExists(filepath.Join(cur, "install", "managed-install.json")) ||
-			piFileExists(filepath.Join(cur, "managed-install.json")) {
-			return true
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
+func piLocate() piInstall {
+	if exe, err := exec.LookPath("pi"); err == nil {
+		return piInstallFor(exe, runtimeGOOS())
 	}
-	return false
+	var markers []string
+	if root := os.Getenv("PI_MANAGED_INSTALL_ROOT"); root != "" {
+		markers = append(markers, filepath.Join(root, "managed-install.json"))
+	}
+	if dir := os.Getenv("PI_CODING_AGENT_DIR"); dir != "" {
+		markers = append(markers, filepath.Join(dir, "install", "managed-install.json"))
+	}
+	home := os.Getenv("HOME")
+	if home == "" {
+		home = homeDir()
+	}
+	if home != "" {
+		markers = append(markers, filepath.Join(home, ".pi", "agent", "install", "managed-install.json"))
+	}
+	for _, m := range markers {
+		if _, entry, ok := piManagedRoot(m); ok {
+			return piInstall{Kind: piManaged, Entry: entry}
+		}
+	}
+	return piInstall{Kind: piAbsent}
 }
 
 func piFileExists(path string) bool {
@@ -125,9 +212,15 @@ func piPrefixWritable(prefix string) bool {
 }
 
 var piAgent = Agent{
-	Name:    "pi",
-	Desc:    "Pi(官方 pi.dev/install.sh / pi update)",
-	Current: binaryVersion("pi"),
+	Name: "pi",
+	Desc: "Pi(官方 pi.dev/install.sh / pi update)",
+	Current: func(ctx context.Context) (string, error) {
+		ins := piLocate()
+		if ins.Kind == piAbsent {
+			return "", ErrNotInstalled
+		}
+		return output(ctx, ins.Entry, "--version")
+	},
 	Latest: func(ctx context.Context, o Opts) (string, error) {
 		if v, ok := manifestVersion(o, "pi"); ok {
 			return v, nil
@@ -135,10 +228,7 @@ var piAgent = Agent{
 		return npmLatest(ctx, piPkg)
 	},
 	Upgrade: func(ctx context.Context, o Opts) error {
-		ins := piInstall{Kind: piAbsent}
-		if exe, err := exec.LookPath("pi"); err == nil {
-			ins = piInstallFor(exe, runtimeGOOS())
-		}
+		ins := piLocate()
 		switch ins.Kind {
 		case piAbsent:
 			if runtimeGOOS() == "windows" {
@@ -146,7 +236,7 @@ var piAgent = Agent{
 			}
 			return runShell(ctx, o, "curl -fsSL https://pi.dev/install.sh | sh")
 		case piManaged:
-			return run(ctx, o, "pi", "update")
+			return run(ctx, o, ins.Entry, "update")
 		case piNPM:
 			args := piNpmArgs(ins.Prefix, ins.Global)
 			if runtimeGOOS() == "windows" {
@@ -167,7 +257,7 @@ var piAgent = Agent{
 			return run(ctx, o, "sudo", append([]string{"npm"}, args...)...)
 		default:
 			fmt.Fprintln(o.Out, "提示:这个 pi 不是官方托管安装也不是 npm 安装,pi update 可能无法自更新。")
-			return run(ctx, o, "pi", "update")
+			return run(ctx, o, ins.Entry, "update")
 		}
 	},
 }

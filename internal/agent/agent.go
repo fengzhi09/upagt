@@ -42,6 +42,44 @@ func (s State) String() string {
 	}
 }
 
+// Action describes what an upgrade invocation will do for an agent.
+type Action int
+
+const (
+	ActionUnknown Action = iota
+	ActionInstall
+	ActionUpdate
+	ActionUnsupported
+)
+
+// String renders the action for the interface.
+func (a Action) String() string {
+	switch a {
+	case ActionInstall:
+		return "新装"
+	case ActionUpdate:
+		return "更新"
+	case ActionUnsupported:
+		return "不支持"
+	default:
+		return "未知"
+	}
+}
+
+// ActionFor maps a probe state to the action upagt will take.
+func ActionFor(st State) Action {
+	switch st {
+	case StateNotInstalled:
+		return ActionInstall
+	case StateUnsupported:
+		return ActionUnsupported
+	case StateUpToDate, StateUpgradable:
+		return ActionUpdate
+	default:
+		return ActionUnknown
+	}
+}
+
 // Opts carries per-run options.
 type Opts struct {
 	GHProxy  string

@@ -64,16 +64,19 @@ upagt --dry-run all
 | comfyui | `git -C ~/ComfyUI rev-parse --short HEAD` | `git ls-remote origin HEAD` | `git -C ~/ComfyUI pull`,不是仓库时 clone |
 | dsh | `dsh --version` | npm `@deepseek-ai/dsh` | `npm install -g @deepseek-ai/dsh@latest` |
 | kimi | `kimi --version` | npm `@moonshot-ai/kimi-code` | `npm install -g @moonshot-ai/kimi-code@latest` |
-| mcode | `mcode --version` | npm `@minimax-ai/code` | `mcode update` |
+| mcode | `mcode --version` | npm `@minimax-ai/code` | `mcode update`;未安装在 Windows 走 `install.ps1`,其它平台走 `install.sh` |
 | orca | dpkg / Info.plist / 注册表 | GitHub Releases API | 下载对应平台安装包并安装 |
-| pi | `pi --version` | npm `@earendil-works/pi-coding-agent` | 按安装形态分派:托管安装 `pi update`;npm 安装 `npm install [-g] --prefix <前缀> @earendil-works/pi-coding-agent@latest`;未安装走官方安装脚本 |
+| pi | `pi --version`,不在 `PATH` 时跑托管标记里的入口 | npm `@earendil-works/pi-coding-agent` | 按安装形态分派:托管安装跑标记里的官方入口加 `update`;npm 安装 `npm install [-g] --prefix <前缀> @earendil-works/pi-coding-agent@latest`;未安装走官方安装脚本 |
 | zcode | dpkg / Info.plist / 注册表 | 官网下载页 | 下载对应平台安装包并安装 |
+
+升级输出会在版本行后打印一行 `动作: 新装 / 更新 / 不支持 / 未知`,交互界面的结果行会在结果前标注 `[新装]`、`[更新]`、`[不支持]` 或 `[未知]`。未安装对应 `新装`,已是最新与可升级对应 `更新`,不支持当前平台对应 `不支持`,版本探测失败对应 `未知`。`未知` 只表示版本探测失败,upagt 仍会尝试执行升级动作;不支持当前平台的 agent 仍计入失败并返回非零。
 
 npm 类 agent 在 Linux 与 macOS 上带 `sudo`,在 Windows 上用 `cmd /c npm` 且不加 sudo。
 
 pi 的升级命令按安装形态选,只认能确定的布局,认不出就不猜:
 
-- 可执行文件所在目录与解析软链后的目录,各自向上最多 6 层有 `install/managed-install.json` 或 `managed-install.json`:官方托管安装,走 `pi update`。
+- 官方托管安装:从入口所在目录与解析软链后的目录各自向上找 `install/managed-install.json` 或 `managed-install.json`,读标记里的 `entrypoint.path`,入口文件必须存在。入口路径或解析后的路径等于标记入口,或解析后的路径落在该安装的 `install/` 目录下,才判托管。向上找不设层数上限,所以软链直指 release 里的 `cli.js` 也判得对;祖先里无关的同名文件不算标记。更新时跑标记里的官方入口加 `update`,不用 `PATH` 里的 `pi`,所以从 release 的 `.bin` 直接启动也能升级。
+- `PATH` 里没有 `pi` 时,依次看 `PI_MANAGED_INSTALL_ROOT`、`PI_CODING_AGENT_DIR`、`$HOME/.pi/agent/install/managed-install.json`,命中就算已安装并走更新,不会被当成未安装。
 - 解析软链后路径里 `node_modules` 后面紧跟 `@earendil-works/pi-coding-agent`:npm 安装。`node_modules` 的父目录叫 `lib` 是 POSIX 全局,前缀取它的上一级,命令带 `-g`;入口在 `<前缀>/node_modules/.bin` 是本地前缀,命令不带 `-g`。
 - Windows 上入口所在目录里有 `node_modules/@earendil-works/pi-coding-agent`:全局安装,前缀是该目录,命令带 `-g`。
 - 其余情况(包括别人的同名 pi 包)先打印提示再试 `pi update`。
@@ -137,21 +140,22 @@ scripts/release.sh v0.1.0
 - `--help`、`status`、四个 `--dry-run` 组合。
 - 交互界面在 pty 下空格勾选、`q` 退出。
 - 清单声明不支持时返回"不支持"且不联网。
-- pi 的三条升级路径在沙箱安装上用 `--dry-run` 验证:官方托管安装、npm 本地前缀安装、未安装。npm 全局形态与 Windows 分支由单元测试覆盖。
+- pi 的升级路径在沙箱安装上用 `--dry-run` 验证:托管安装不在 `PATH`、从 release 的 `.bin` 启动、额外一层软链、npm 本地前缀、未安装。npm 全局形态、祖先无关标记与 Windows 分支由单元测试覆盖。
+- 空 `PATH` 下 `--dry-run all`:每个未安装的 agent 都打印安装命令而不是报错。
 
 未验证:
 
 - Windows 与 macOS 上的实际安装路径:NSIS 静默安装、dmg 挂载拷贝、注册表与 Info.plist 读版本。
 - 任何真实升级动作,本机只跑过 `--dry-run`。
 - pi 在 Windows 上的 npm 分支与 `install.ps1` 分支只经过编译与单元测试。
+- mcode 在 Windows 未安装时走 `install.ps1` 的分支只经过交叉编译,未在 Windows 上运行。
 
 已知限制:
 
-- pi 的托管安装如果不在 `PATH` 上,会被当成未安装并走官方安装脚本。
 - Windows 上的本地前缀形态(`<项目>/node_modules/.bin/pi.cmd`)识别不了,会落到提示加 `pi update`,而 npm 安装的 pi 不支持自更新,升级会失败。
-- 软链直接指向托管安装 release 里的 `cli.js` 时,离标记超过 6 层,会落到提示加 `pi update`;命令本身正确,不会破坏安装。
-- 从托管安装 release 的 `.bin` 直接启动(不经官方 launcher)时,`pi update` 自身会因为缺少 `PI_MANAGED_INSTALL_ROOT` 而失败;不会覆盖官方目录,但升级不会发生。
-- 祖先目录里任意名为 `managed-install.json` 的文件都会被当成托管标记,项目里恰好有这个文件时会误判。
+- 托管标记里的 `entrypoint.path` 指向的文件不存在时(安装被删了一半),而 `PATH` 里又没有 `pi`,会被当成未安装并走官方安装脚本。
+- 同样标记损坏、但 `PATH` 上的 `pi` 软链进托管安装的 release 目录时,会退化成 npm 本地前缀,真实执行会把包写进 `…/install/releases/<版本>` 目录,而不是更新托管安装。
+- pi 的版本号与升级入口都取自标记里的 `entrypoint.path`。标记指向的 launcher 与 `PATH` 上实际在用的 `pi` 不是同一个 release 时,报告的版本可能与实际在用的二进制不一致。
 
 ## License
 

@@ -166,12 +166,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pending--
 		}
 	case upgradeMsg:
-		line := fmt.Sprintf("✓ %s 完成", msg.name)
+		act := m.actionFor(msg.name)
+		line := fmt.Sprintf("✓ %s [%s] 完成", msg.name, act)
 		if m.opts.DryRun {
-			line = fmt.Sprintf("· %s 演练结束,未执行", msg.name)
+			line = fmt.Sprintf("· %s [%s] 演练结束,未执行", msg.name, act)
 		}
 		if msg.err != nil {
-			line = fmt.Sprintf("✗ %s 失败: %v", msg.name, msg.err)
+			line = fmt.Sprintf("✗ %s [%s] 失败: %v", msg.name, act, msg.err)
 		}
 		m.log = append(m.log, line)
 		if out := strings.TrimSpace(msg.out); out != "" {
@@ -226,6 +227,15 @@ func (m Model) start() (tea.Model, tea.Cmd) {
 	m.log = nil
 	m.queue = queue[1:]
 	return m, m.upgrade(queue[0])
+}
+
+func (m Model) actionFor(name string) agent.Action {
+	for _, r := range m.rows {
+		if r.name == name {
+			return agent.ActionFor(r.state)
+		}
+	}
+	return agent.ActionUnknown
 }
 
 func tail(lines []string, n int) []string {

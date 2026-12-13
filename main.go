@@ -250,6 +250,7 @@ func upgrade(names []string, opts agent.Opts) int {
 		} else {
 			fmt.Printf("%s → %s (%s)\n", orDash(cur), orDash(latest), st)
 		}
+		fmt.Printf("动作: %s\n", agent.ActionFor(st))
 		if err := a.UpgradeChecked(ctx, opts); err != nil {
 			fmt.Printf("✗ %s 失败: %v\n", a.Name, err)
 			failed++

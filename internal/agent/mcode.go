@@ -19,7 +19,7 @@ var mcodeAgent = Agent{
 	Upgrade: func(ctx context.Context, o Opts) error {
 		if !have("mcode") {
 			if runtime.GOOS == "windows" {
-				return fmt.Errorf("Windows 上请用官方安装包安装 mcode")
+				return run(ctx, o, "powershell", "-NoProfile", "-Command", "irm https://filecdn.minimax.chat/public/install.ps1 | iex")
 			}
 			return runShell(ctx, o, "curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash")
 		}

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"io"
 	"testing"
 
@@ -114,5 +115,60 @@ func TestProbeMsgUpdatesRow(t *testing.T) {
 	got := next.(Model)
 	if got.rows[1].cur != "1.0.0" || got.rows[1].latest != "1.1.0" || got.rows[1].state != agent.StateUpgradable {
 		t.Fatalf("探测结果应写入对应行,实际 %+v", got.rows[1])
+	}
+}
+
+func TestUpgradeMsgLogsActionTag(t *testing.T) {
+	cases := []struct {
+		name   string
+		rows   []row
+		dryRun bool
+		msg    upgradeMsg
+		want   string
+	}{
+		{
+			name: "upgradable done",
+			rows: []row{{name: "alpha", state: agent.StateUpgradable, selected: true}},
+			msg:  upgradeMsg{name: "alpha"},
+			want: "✓ alpha [更新] 完成",
+		},
+		{
+			name: "not installed done",
+			rows: []row{{name: "beta", state: agent.StateNotInstalled, selected: true}},
+			msg:  upgradeMsg{name: "beta"},
+			want: "✓ beta [新装] 完成",
+		},
+		{
+			name:   "not installed dry run",
+			rows:   []row{{name: "beta", state: agent.StateNotInstalled, selected: true}},
+			dryRun: true,
+			msg:    upgradeMsg{name: "beta"},
+			want:   "· beta [新装] 演练结束,未执行",
+		},
+		{
+			name: "unsupported failed",
+			rows: []row{{name: "gamma", state: agent.StateUnsupported, selected: true}},
+			msg:  upgradeMsg{name: "gamma", err: errors.New("不支持当前平台")},
+			want: "✗ gamma [不支持] 失败: 不支持当前平台",
+		},
+		{
+			name: "missing row falls back to unknown",
+			rows: []row{{name: "alpha", state: agent.StateUpgradable}},
+			msg:  upgradeMsg{name: "ghost"},
+			want: "✓ ghost [未知] 完成",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := New(nil, agent.Opts{Out: io.Discard, DryRun: c.dryRun})
+			m.rows = c.rows
+			m.pending = 0
+			m.running = true
+			next, _ := m.Update(c.msg)
+			got := next.(Model)
+			if len(got.log) == 0 || got.log[0] != c.want {
+				t.Fatalf("m.log = %v, want first line %q", got.log, c.want)
+			}
+		})
 	}
 }

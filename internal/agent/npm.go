@@ -32,15 +32,19 @@ func npmLatest(ctx context.Context, pkg string) (string, error) {
 
 // npmUpgrade installs the package globally. Windows has no sudo and needs the
 // shell to resolve npm.cmd.
-func npmUpgrade(ctx context.Context, o Opts, pkg string) error {
-	if runtime.GOOS == "windows" {
-		return run(ctx, o, "cmd", "/c", "npm", "install", "-g", pkg+"@latest")
+func npmUpgrade(ctx context.Context, o Opts, pkg string, allowScripts []string) error {
+	args := []string{"install", "-g", pkg + "@latest"}
+	if len(allowScripts) > 0 {
+		args = append(args, "--allow-scripts="+strings.Join(allowScripts, ","))
 	}
-	return run(ctx, o, "sudo", "npm", "install", "-g", pkg+"@latest")
+	if runtime.GOOS == "windows" {
+		return run(ctx, o, "cmd", append([]string{"/c", "npm"}, args...)...)
+	}
+	return run(ctx, o, "sudo", append([]string{"npm"}, args...)...)
 }
 
 // npmAgent builds an agent installed through a global npm package.
-func npmAgent(name, desc, bin, pkg string, pre func(ctx context.Context, o Opts) error) Agent {
+func npmAgent(name, desc, bin, pkg string, allowScripts []string, pre func(ctx context.Context, o Opts) error) Agent {
 	return Agent{
 		Name:    name,
 		Desc:    desc,
@@ -57,18 +61,18 @@ func npmAgent(name, desc, bin, pkg string, pre func(ctx context.Context, o Opts)
 					return err
 				}
 			}
-			return npmUpgrade(ctx, o, pkg)
+			return npmUpgrade(ctx, o, pkg, allowScripts)
 		},
 	}
 }
 
-var claudeAgent = npmAgent("claude", "Claude Code(npm @anthropic-ai/claude-code)", "claude", "@anthropic-ai/claude-code", nil)
+var claudeAgent = npmAgent("claude", "Claude Code(npm @anthropic-ai/claude-code)", "claude", "@anthropic-ai/claude-code", []string{"@anthropic-ai/claude-code"}, nil)
 
-var codexAgent = npmAgent("codex", "OpenAI Codex CLI(npm @openai/codex)", "codex", "@openai/codex", nil)
+var codexAgent = npmAgent("codex", "OpenAI Codex CLI(npm @openai/codex)", "codex", "@openai/codex", nil, nil)
 
-var dshAgent = npmAgent("dsh", "DeepSeek Harness(npm @deepseek-ai/dsh)", "dsh", "@deepseek-ai/dsh", nil)
+var dshAgent = npmAgent("dsh", "DeepSeek Harness(npm @deepseek-ai/dsh)", "dsh", "@deepseek-ai/dsh", nil, nil)
 
-var kimiAgent = npmAgent("kimi", "Kimi Code CLI(npm @moonshot-ai/kimi-code)", "kimi", "@moonshot-ai/kimi-code", ensureKimiAllowScripts)
+var kimiAgent = npmAgent("kimi", "Kimi Code CLI(npm @moonshot-ai/kimi-code)", "kimi", "@moonshot-ai/kimi-code", nil, ensureKimiAllowScripts)
 
 // ensureKimiAllowScripts adds the packages whose install scripts npm would
 // otherwise ask about interactively to the user-level allow-scripts list.

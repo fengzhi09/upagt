@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/fengzhi09/upagt/internal/agent"
+	"github.com/fengzhi09/upagt/internal/manifest"
 )
 
 func TestParseArgsTreatsStatusAndAllAsFlags(t *testing.T) {
@@ -77,4 +80,80 @@ func TestUsageListsEveryAgent(t *testing.T) {
 			t.Fatalf("帮助里缺少 %s", a.Name)
 		}
 	}
+}
+
+func TestUpgradeAgentsSummaryAndVerification(t *testing.T) {
+	t.Run("mixed success and verification failure", func(t *testing.T) {
+		okCur := "1.0.0"
+		okAgent := agent.Agent{
+			Name:    "ok-agent",
+			Current: func(context.Context) (string, error) { return okCur, nil },
+			Latest:  func(context.Context, agent.Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, agent.Opts) error {
+				okCur = "2.0.0"
+				return nil
+			},
+		}
+		staleAgent := agent.Agent{
+			Name:    "stale-agent",
+			Current: func(context.Context) (string, error) { return "1.0.0", nil },
+			Latest:  func(context.Context, agent.Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, agent.Opts) error { return nil },
+		}
+		unsupAgent := agent.Agent{
+			Name:    "unsup-agent",
+			Current: func(context.Context) (string, error) { return "1.0.0", nil },
+			Latest:  func(context.Context, agent.Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, agent.Opts) error { return nil },
+		}
+		m := &manifest.Manifest{Agents: map[string]manifest.Entry{
+			"unsup-agent": {Platforms: []string{"plan9/amd64"}},
+		}}
+		var buf bytes.Buffer
+		code := upgradeAgents([]agent.Agent{okAgent, staleAgent, unsupAgent}, agent.Opts{Manifest: m, Out: &buf})
+		if code != 1 {
+			t.Fatalf("有失败项时退出码应为 1,实际 %d,输出:\n%s", code, buf.String())
+		}
+		out := buf.String()
+		for _, want := range []string{"动作: 更新", "动作: 不支持", "2 个 agent 失败。", "完成:成功 1 个,失败 2 个"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("输出应包含 %q,实际:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("all succeeded", func(t *testing.T) {
+		a := agent.Agent{
+			Name:    "ok-agent",
+			Current: func(context.Context) (string, error) { return "2.0.0", nil },
+			Latest:  func(context.Context, agent.Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, agent.Opts) error { return nil },
+		}
+		var buf bytes.Buffer
+		code := upgradeAgents([]agent.Agent{a}, agent.Opts{Out: &buf})
+		if code != 0 {
+			t.Fatalf("全部成功时退出码应为 0,实际 %d", code)
+		}
+		if !strings.Contains(buf.String(), "完成:成功 1 个,失败 0 个") {
+			t.Fatalf("全部成功时也应打印明确结果行,实际:\n%s", buf.String())
+		}
+	})
+
+	t.Run("dry run summary", func(t *testing.T) {
+		a := agent.Agent{
+			Name:    "dry-agent",
+			Current: func(context.Context) (string, error) { return "1.0.0", nil },
+			Latest:  func(context.Context, agent.Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, agent.Opts) error { return nil },
+		}
+		var buf bytes.Buffer
+		code := upgradeAgents([]agent.Agent{a}, agent.Opts{DryRun: true, Out: &buf})
+		if code != 0 {
+			t.Fatalf("演练全部通过时退出码应为 0,实际 %d", code)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "演练结束:成功 1 个,失败 0 个") {
+			t.Fatalf("演练模式结尾应打印演练结束汇总,实际:\n%s", out)
+		}
+	})
 }

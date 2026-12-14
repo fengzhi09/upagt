@@ -142,7 +142,7 @@ func run(args []string) int {
 		return 0
 	}
 
-	opts := agent.Opts{Out: os.Stdout, DryRun: o.dryRun, GHProxy: o.ghProxy}
+	opts := agent.Opts{In: os.Stdin, Out: os.Stdout, DryRun: o.dryRun, GHProxy: o.ghProxy}
 	m, err := loadManifest(context.Background(), o.manifestSrc)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "读取清单失败:", err)
@@ -240,33 +240,46 @@ func upgrade(names []string, opts agent.Opts) int {
 		}
 		agents = append(agents, a)
 	}
+	return upgradeAgents(agents, opts)
+}
+
+func upgradeAgents(agents []agent.Agent, opts agent.Opts) int {
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
 	ctx := context.Background()
 	failed := 0
 	for _, a := range agents {
-		fmt.Printf("\n=== %s ===\n", a.Name)
+		fmt.Fprintf(opts.Out, "\n=== %s ===\n", a.Name)
 		cur, latest, st, err := agent.Evaluate(ctx, a, opts)
 		if err != nil {
-			fmt.Printf("版本查询失败: %v\n", err)
+			fmt.Fprintf(opts.Out, "版本查询失败: %v\n", err)
 		} else {
-			fmt.Printf("%s → %s (%s)\n", orDash(cur), orDash(latest), st)
+			fmt.Fprintf(opts.Out, "%s → %s (%s)\n", orDash(cur), orDash(latest), st)
 		}
-		fmt.Printf("动作: %s\n", agent.ActionFor(st))
-		if err := a.UpgradeChecked(ctx, opts); err != nil {
-			fmt.Printf("✗ %s 失败: %v\n", a.Name, err)
+		fmt.Fprintf(opts.Out, "动作: %s\n", agent.ActionFor(st))
+		if err := a.UpgradeVerified(ctx, opts); err != nil {
+			fmt.Fprintf(opts.Out, "✗ %s 失败: %v\n", a.Name, err)
 			failed++
 			continue
 		}
 		if opts.DryRun {
-			fmt.Printf("· %s 演练结束,未执行任何命令\n", a.Name)
+			fmt.Fprintf(opts.Out, "· %s 演练结束,未执行任何命令\n", a.Name)
 			continue
 		}
-		fmt.Printf("✓ %s 完成\n", a.Name)
+		fmt.Fprintf(opts.Out, "✓ %s 完成\n", a.Name)
+	}
+	succeeded := len(agents) - failed
+	label := "完成"
+	if opts.DryRun {
+		label = "演练结束"
 	}
 	if failed > 0 {
-		fmt.Printf("\n%d 个 agent 失败。\n", failed)
+		fmt.Fprintf(opts.Out, "\n%d 个 agent 失败。\n", failed)
+		fmt.Fprintf(opts.Out, "%s:成功 %d 个,失败 %d 个\n", label, succeeded, failed)
 		return 1
 	}
-	fmt.Println("\n完成。")
+	fmt.Fprintf(opts.Out, "\n%s:成功 %d 个,失败 %d 个\n", label, succeeded, failed)
 	return 0
 }
 

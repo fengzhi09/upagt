@@ -3,7 +3,9 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -274,4 +276,270 @@ func TestMcodeNotInstalledDryRun(t *testing.T) {
 	if !strings.Contains(buf.String(), "https://filecdn.minimax.chat/public/install.sh") {
 		t.Fatalf("linux 未安装 mcode 应打印 install.sh,实际: %s", buf.String())
 	}
+}
+
+func TestUpgradeVerified(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("probe error", func(t *testing.T) {
+		probeErr := errors.New("native binary missing")
+		a := Agent{
+			Name:    "fake",
+			Current: func(context.Context) (string, error) { return "", probeErr },
+			Latest:  func(context.Context, Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, Opts) error { return nil },
+		}
+		err := a.UpgradeVerified(ctx, Opts{Out: io.Discard})
+		if err == nil {
+			t.Fatal("升级后探测报错时应当返回错误")
+		}
+		if !errors.Is(err, probeErr) {
+			t.Fatalf("应包装原始探测错误,实际: %v", err)
+		}
+		if !strings.Contains(err.Error(), "升级后版本探测失败") {
+			t.Fatalf("错误文案缺少提示,实际: %v", err)
+		}
+	})
+
+	t.Run("still upgradable", func(t *testing.T) {
+		a := Agent{
+			Name:    "fake",
+			Current: func(context.Context) (string, error) { return "1.0.0", nil },
+			Latest:  func(context.Context, Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, Opts) error { return nil },
+		}
+		err := a.UpgradeVerified(ctx, Opts{Out: io.Discard})
+		if err == nil {
+			t.Fatal("升级后仍是旧版本时应当返回错误")
+		}
+		msg := err.Error()
+		for _, want := range []string{"1.0.0", "2.0.0", StateUpgradable.String(), "升级命令已返回成功,但版本没有变化"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("错误文案应包含 %q,实际: %s", want, msg)
+			}
+		}
+	})
+
+	t.Run("not installed", func(t *testing.T) {
+		a := Agent{
+			Name:    "fake",
+			Current: func(context.Context) (string, error) { return "", ErrNotInstalled },
+			Latest:  func(context.Context, Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, Opts) error { return nil },
+		}
+		err := a.UpgradeVerified(ctx, Opts{Out: io.Discard})
+		if err == nil {
+			t.Fatal("升级后仍未安装时应当返回错误")
+		}
+		msg := err.Error()
+		for _, want := range []string{"2.0.0", StateNotInstalled.String(), "升级命令已返回成功,但版本没有变化"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("错误文案应包含 %q,实际: %s", want, msg)
+			}
+		}
+	})
+
+	t.Run("up to date", func(t *testing.T) {
+		cur := "1.0.0"
+		a := Agent{
+			Name:    "fake",
+			Current: func(context.Context) (string, error) { return cur, nil },
+			Latest:  func(context.Context, Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, Opts) error {
+				cur = "2.0.0"
+				return nil
+			},
+		}
+		if err := a.UpgradeVerified(ctx, Opts{Out: io.Discard}); err != nil {
+			t.Fatalf("升级到最新后应返回 nil,实际: %v", err)
+		}
+	})
+
+	t.Run("dry run skips verification", func(t *testing.T) {
+		probed := false
+		a := Agent{
+			Name: "fake",
+			Current: func(context.Context) (string, error) {
+				probed = true
+				return "", errors.New("should not probe")
+			},
+			Latest:  func(context.Context, Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, Opts) error { return nil },
+		}
+		if err := a.UpgradeVerified(ctx, Opts{DryRun: true, Out: io.Discard}); err != nil {
+			t.Fatalf("DryRun 应跳过校验返回 nil,实际: %v", err)
+		}
+		if probed {
+			t.Fatal("DryRun 不应触发升级后版本探测")
+		}
+	})
+
+	t.Run("unsupported platform", func(t *testing.T) {
+		m := &manifest.Manifest{Agents: map[string]manifest.Entry{
+			"fake": {Platforms: []string{"plan9/amd64"}},
+		}}
+		called := false
+		a := Agent{
+			Name:    "fake",
+			Current: func(context.Context) (string, error) { return "2.0.0", nil },
+			Latest:  func(context.Context, Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, Opts) error {
+				called = true
+				return nil
+			},
+		}
+		o := Opts{Manifest: m, Out: io.Discard}
+		checkedErr := a.UpgradeChecked(ctx, o)
+		verifiedErr := a.UpgradeVerified(ctx, o)
+		if verifiedErr == nil || checkedErr == nil || verifiedErr.Error() != checkedErr.Error() {
+			t.Fatalf("平台不支持时应返回与 UpgradeChecked 相同的错误: got=%v want=%v", verifiedErr, checkedErr)
+		}
+		if called {
+			t.Fatal("平台不支持时不应执行 Upgrade")
+		}
+	})
+
+	t.Run("upgrade error short-circuits", func(t *testing.T) {
+		upErr := errors.New("install failed")
+		probed := false
+		a := Agent{
+			Name: "fake",
+			Current: func(context.Context) (string, error) {
+				probed = true
+				return "1.0.0", nil
+			},
+			Latest:  func(context.Context, Opts) (string, error) { return "2.0.0", nil },
+			Upgrade: func(context.Context, Opts) error { return upErr },
+		}
+		err := a.UpgradeVerified(ctx, Opts{Out: io.Discard})
+		if !errors.Is(err, upErr) {
+			t.Fatalf("Upgrade 出错时应直接返回原错,实际: %v", err)
+		}
+		if probed {
+			t.Fatal("Upgrade 出错时不应触发升级后版本探测")
+		}
+	})
+}
+
+func TestNpmAllowScriptsDryRun(t *testing.T) {
+	ctx := context.Background()
+
+	var claudeBuf bytes.Buffer
+	if err := claudeAgent.Upgrade(ctx, Opts{DryRun: true, Out: &claudeBuf}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(claudeBuf.String(), "--allow-scripts=@anthropic-ai/claude-code") {
+		t.Fatalf("claude 演练命令应包含 --allow-scripts=@anthropic-ai/claude-code,实际: %s", claudeBuf.String())
+	}
+
+	var codexBuf bytes.Buffer
+	if err := codexAgent.Upgrade(ctx, Opts{DryRun: true, Out: &codexBuf}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(codexBuf.String(), "--allow-scripts") {
+		t.Fatalf("codex 演练命令不应包含 --allow-scripts,实际: %s", codexBuf.String())
+	}
+}
+
+func TestInteractive(t *testing.T) {
+	ctx := context.Background()
+	binName := func(base string) string {
+		if runtime.GOOS == "windows" {
+			return base + ".exe"
+		}
+		return base
+	}
+
+	t.Run("mcode installed", func(t *testing.T) {
+		dir := evalTempDir(t)
+		writeTestFile(t, filepath.Join(dir, binName("mcode")), "#!/bin/sh\nexit 0\n", 0o755)
+		t.Setenv("PATH", dir)
+		if mcodeAgent.Interactive == nil || !mcodeAgent.Interactive(ctx, Opts{}) {
+			t.Fatal("mcode 已安装时 Interactive 应为 true")
+		}
+		if mcodeAgent.Interactive(ctx, Opts{DryRun: true}) {
+			t.Fatal("DryRun 时 mcode 的 Interactive 应为 false")
+		}
+	})
+
+	t.Run("mcode absent", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		if mcodeAgent.Interactive == nil || mcodeAgent.Interactive(ctx, Opts{}) {
+			t.Fatal("mcode 未安装时 Interactive 应为 false")
+		}
+	})
+
+	t.Run("pi absent", func(t *testing.T) {
+		empty := t.TempDir()
+		t.Setenv("PATH", empty)
+		t.Setenv("HOME", empty)
+		t.Setenv("USERPROFILE", empty)
+		t.Setenv("PI_MANAGED_INSTALL_ROOT", "")
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		if piAgent.Interactive == nil || !piAgent.Interactive(ctx, Opts{}) {
+			t.Fatal("pi 未安装时 Interactive 应为 true")
+		}
+		if piAgent.Interactive(ctx, Opts{DryRun: true}) {
+			t.Fatal("DryRun 时 pi 的 Interactive 应为 false")
+		}
+	})
+
+	t.Run("pi installed", func(t *testing.T) {
+		dir := evalTempDir(t)
+		writeTestFile(t, filepath.Join(dir, binName("pi")), "#!/bin/sh\nexit 0\n", 0o755)
+		t.Setenv("PATH", dir)
+		if piAgent.Interactive == nil || piAgent.Interactive(ctx, Opts{}) {
+			t.Fatal("pi 已安装时 Interactive 应为 false")
+		}
+	})
+}
+
+func TestRunPassesStdin(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 无 cat 命令")
+	}
+	ctx := context.Background()
+
+	var buf bytes.Buffer
+	if err := run(ctx, Opts{In: strings.NewReader("hi"), Out: &buf}, "cat"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "hi") {
+		t.Fatalf("run 应把 Opts.In 传给子进程,实际输出: %q", buf.String())
+	}
+
+	buf.Reset()
+	if err := runShell(ctx, Opts{In: strings.NewReader("shell-hi"), Out: &buf}, "cat"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "shell-hi") {
+		t.Fatalf("runShell 应把 Opts.In 传给子进程,实际输出: %q", buf.String())
+	}
+}
+
+func TestSudoNeedsPassword(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		if SudoNeedsPassword() {
+			t.Fatal("Windows 上 SudoNeedsPassword 应返回 false")
+		}
+		return
+	}
+
+	t.Run("no password needed", func(t *testing.T) {
+		dir := evalTempDir(t)
+		writeTestFile(t, filepath.Join(dir, "sudo"), "#!/bin/sh\nexit 0\n", 0o755)
+		t.Setenv("PATH", dir)
+		if SudoNeedsPassword() {
+			t.Fatal("sudo -n true 成功时应返回 false")
+		}
+	})
+
+	t.Run("password needed", func(t *testing.T) {
+		dir := evalTempDir(t)
+		writeTestFile(t, filepath.Join(dir, "sudo"), "#!/bin/sh\nexit 1\n", 0o755)
+		t.Setenv("PATH", dir)
+		if !SudoNeedsPassword() {
+			t.Fatal("sudo -n true 失败时应返回 true")
+		}
+	})
 }

@@ -227,6 +227,7 @@ var piAgent = Agent{
 		}
 		return npmLatest(ctx, piPkg)
 	},
+	Interactive: func(ctx context.Context, o Opts) bool { return !o.DryRun && piLocate().Kind == piAbsent },
 	Upgrade: func(ctx context.Context, o Opts) error {
 		ins := piLocate()
 		switch ins.Kind {

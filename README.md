@@ -48,6 +48,15 @@ upagt --help               显示帮助
 
 交互界面按键:`↑/↓` 或 `j/k` 移动,`空格` 勾选,`a` 全选可升级,`r` 重新查询,`enter` 开始升级,`q` 退出。
 
+界面是全屏渲染,每一行按终端宽度截断,不折行;宽度按显示宽度算(中文与 emoji 占 2 列,组合字符与变体选择符占 0 列)。开始升级后显示两行进度:
+
+- `主进度:第 k/n 个 · 成功 x · 失败 y`
+- `子进度:<spinner 或结果标记> <name> [<动作>] <当前 agent 输出的最后一行>`
+
+全部跑完后显示汇总行 `完成:成功 x 个,失败 y 个`(演练模式是 `演练结束:…`)和逐条结果行。终端高度放不下全部结果行时,优先保留失败项,其余从新到旧补,放不下的部分用 `… 另有 N 条结果未显示` 标出;只放得下一行时不输出 `结果:` 标签,那一行给失败明细;一行都放不下时整个结果区不输出,汇总计数始终在。
+
+需要交互的 agent(mcode 已安装时的 `mcode update`、pi 未安装时的官方安装脚本,以及 `sudo` 需要密码时的所有 agent)会暂停界面、把终端交给子进程,提示正常显示也能回答;子进程结束后界面自动恢复。不需要交互的 agent 走流式输出,输出按行进界面,缓冲只留最后 5 行,并且不把 stdin 交给子进程,免得它抢按键。`--dry-run` 一律不交互。
+
 ```sh
 upagt
 upagt kimi codex
@@ -59,7 +68,7 @@ upagt --dry-run all
 
 | name | 当前版本探测 | 最新版本来源 | 升级动作 |
 |---|---|---|---|
-| claude | `claude --version` | npm `@anthropic-ai/claude-code` | `npm install -g @anthropic-ai/claude-code@latest` |
+| claude | `claude --version` | npm `@anthropic-ai/claude-code` | `npm install -g @anthropic-ai/claude-code@latest --allow-scripts=@anthropic-ai/claude-code` |
 | codex | `codex --version` | npm `@openai/codex` | `npm install -g @openai/codex@latest` |
 | comfyui | `git -C ~/ComfyUI rev-parse --short HEAD` | `git ls-remote origin HEAD` | `git -C ~/ComfyUI pull`,不是仓库时 clone |
 | dsh | `dsh --version` | npm `@deepseek-ai/dsh` | `npm install -g @deepseek-ai/dsh@latest` |
@@ -72,6 +81,10 @@ upagt --dry-run all
 升级输出会在版本行后打印一行 `动作: 新装 / 更新 / 不支持 / 未知`,交互界面的结果行会在结果前标注 `[新装]`、`[更新]`、`[不支持]` 或 `[未知]`。未安装对应 `新装`,已是最新与可升级对应 `更新`,不支持当前平台对应 `不支持`,版本探测失败对应 `未知`。`未知` 只表示版本探测失败,upagt 仍会尝试执行升级动作;不支持当前平台的 agent 仍计入失败并返回非零。
 
 npm 类 agent 在 Linux 与 macOS 上带 `sudo`,在 Windows 上用 `cmd /c npm` 且不加 sudo。
+
+只有 claude 的升级命令带 `--allow-scripts=@anthropic-ai/claude-code`。npm 12 默认跳过安装脚本,而 `@anthropic-ai/claude-code` 靠 `postinstall` 装原生二进制,不带这个参数会把 claude 装坏。命令行上的 `--allow-scripts` 会整体覆盖 `.npmrc` 里的列表,所以 codex 与 dsh 不带,kimi 仍走 `ensureKimiAllowScripts` 改用户级配置。
+
+升级后会重新探测一次版本:探测失败报 `升级后版本探测失败`;探测到的状态不是"已是最新"就报失败,并在文案里说明"升级命令已返回成功,但版本没有变化"。`--dry-run` 不做这一步校验。升级命令退出码 0 但什么都没升级的情况(例如没有终端时跑 `mcode update`)因此会被报成失败,而不是报成完成。
 
 pi 的升级命令按安装形态选,只认能确定的布局,认不出就不猜:
 
@@ -142,6 +155,11 @@ scripts/release.sh v0.1.0
 - 清单声明不支持时返回"不支持"且不联网。
 - pi 的升级路径在沙箱安装上用 `--dry-run` 验证:托管安装不在 `PATH`、从 release 的 `.bin` 启动、额外一层软链、npm 本地前缀、未安装。npm 全局形态、祖先无关标记与 Windows 分支由单元测试覆盖。
 - 空 `PATH` 下 `--dry-run all`:每个未安装的 agent 都打印安装命令而不是报错。
+- 交互界面在 120x40、100x24、60x30 与 20 列终端下的渲染:没有重复表头、列对齐、没有折行、没有替换字符。
+- 主进度、子进度、汇总行与逐条结果行;24 行终端放不下 8 条结果时,失败行仍在屏上并有 `… 另有 N 条结果未显示`。
+- 交互接管:在 `/tmp` 副本里用假 agent 实测,提示能显示也能回答,界面恢复后完好,汇总计数正确。
+- 升级后版本校验:假 agent 升级后版本变化时判成功,版本不变时判失败并带上说明。
+- 独立验收(mcode 会话)复核了 agent 层、界面层与 v0.1.4 的回归项。
 
 未验证:
 
@@ -149,6 +167,9 @@ scripts/release.sh v0.1.0
 - 任何真实升级动作,本机只跑过 `--dry-run`。
 - pi 在 Windows 上的 npm 分支与 `install.ps1` 分支只经过编译与单元测试。
 - mcode 在 Windows 未安装时走 `install.ps1` 的分支只经过交叉编译,未在 Windows 上运行。
+- 真实 `sudo` 密码输入下的终端接管:本机 `sudo -n true` 退出码 0,不需要密码,这条分支没跑到。
+- 真实 `mcode update` 与 pi 官方安装脚本的交互接管:只在假 agent 上验证过。
+- 升级后版本校验在真实升级上的表现:本机真实 agent 只跑过 `--dry-run`。
 
 已知限制:
 
@@ -156,6 +177,16 @@ scripts/release.sh v0.1.0
 - 托管标记里的 `entrypoint.path` 指向的文件不存在时(安装被删了一半),而 `PATH` 里又没有 `pi`,会被当成未安装并走官方安装脚本。
 - 同样标记损坏、但 `PATH` 上的 `pi` 软链进托管安装的 release 目录时,会退化成 npm 本地前缀,真实执行会把包写进 `…/install/releases/<版本>` 目录,而不是更新托管安装。
 - pi 的版本号与升级入口都取自标记里的 `entrypoint.path`。标记指向的 launcher 与 `PATH` 上实际在用的 `pi` 不是同一个 release 时,报告的版本可能与实际在用的二进制不一致。
+- 交互路径的子进程输出会被全屏界面盖住,跑完在界面里看不到,按 `q` 退出后普通屏才留下。这是"暂停界面、把终端交给子进程"的直接后果。
+- 交互路径把子进程的 stderr 并进了 stdout。
+- npm 系 agent 固定用 `sudo npm install -g`。在 nvm 或用户级前缀的机器上会装到与 `PATH` 不同的前缀,升级后校验会把它报成失败;本机前缀一致,不受影响。
+- 本机 `sudo` 需要密码时,界面里连 comfyui 这种不碰 sudo 的 agent 也会走终端接管。
+- `SudoNeedsPassword` 把"sudo 不存在"当成"需要密码"。
+- 升级本身成功、但随后的版本探测撞上网络抖动时,会被报成失败。
+- 本机版本比清单声明的还新时,状态显示"已是最新"而不是"可升级";动作标签仍是"更新"。
+- `--dry-run` 下 kimi 仍会跑一次只读的 `npm config get allow-scripts`,npm 自己会写 `~/.npm/_logs` 与 `~/.npm/_cacache`;upagt 自身零写入。
+- 终端高度放不下全部结果行时只显示一部分(失败项优先);连一行都放不下时结果区整个不输出,只剩汇总计数。
+- 升级进行中,当前 agent 的输出缓冲(最多 5 行)没有纳入高度预算:终端低于约 22 行且 agent 较多时,视图会超出终端高度,底部几行(最后一行输出、空行、按键提示行)与已完成 agent 的失败行会被挤掉,跑完后恢复。默认 24 行终端不受影响。
 
 ## License
 

@@ -34,6 +34,9 @@ func run(ctx context.Context, o Opts, name string, args ...string) error {
 		return nil
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
+	if o.In != nil {
+		cmd.Stdin = o.In
+	}
 	cmd.Stdout = o.Out
 	cmd.Stderr = o.Out
 	return cmd.Run()
@@ -46,6 +49,9 @@ func runShell(ctx context.Context, o Opts, script string) error {
 		return nil
 	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", script)
+	if o.In != nil {
+		cmd.Stdin = o.In
+	}
 	cmd.Stdout = o.Out
 	cmd.Stderr = o.Out
 	return cmd.Run()

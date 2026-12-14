@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"runtime"
 
 	"github.com/fengzhi09/upagt/internal/manifest"
@@ -85,6 +86,7 @@ type Opts struct {
 	GHProxy  string
 	DryRun   bool
 	Manifest *manifest.Manifest
+	In       io.Reader
 	Out      io.Writer
 }
 
@@ -98,6 +100,8 @@ type Agent struct {
 	// Compare overrides the default semantic-version comparison, for agents
 	// such as git checkouts whose version is a commit hash.
 	Compare func(cur, latest string) State
+	// Interactive reports whether upgrading this agent may prompt on the terminal.
+	Interactive func(ctx context.Context, o Opts) bool
 }
 
 // All is the registry, ordered by name.
@@ -131,6 +135,41 @@ func (a Agent) UpgradeChecked(ctx context.Context, o Opts) error {
 		return fmt.Errorf("%s 不支持当前平台 %s", a.Name, Platform())
 	}
 	return a.Upgrade(ctx, o)
+}
+
+// UpgradeVerified runs UpgradeChecked and, unless DryRun is set, re-probes the
+// agent to confirm it actually reached the latest version.
+func (a Agent) UpgradeVerified(ctx context.Context, o Opts) error {
+	if err := a.UpgradeChecked(ctx, o); err != nil {
+		return err
+	}
+	if o.DryRun {
+		return nil
+	}
+	cur, latest, st, err := Evaluate(ctx, a, o)
+	if err != nil {
+		return fmt.Errorf("升级后版本探测失败: %w", err)
+	}
+	if st != StateUpToDate {
+		return fmt.Errorf("升级后版本仍是 %s,最新是 %s (%s);升级命令已返回成功,但版本没有变化", versionOrDash(cur), versionOrDash(latest), st)
+	}
+	return nil
+}
+
+func versionOrDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// SudoNeedsPassword reports whether running sudo non-interactively would ask
+// for a password. Always returns false on Windows.
+func SudoNeedsPassword() bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	return exec.Command("sudo", "-n", "true").Run() != nil
 }
 
 // Evaluate probes the installed and the latest version and compares them. An

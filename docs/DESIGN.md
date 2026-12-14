@@ -18,7 +18,7 @@
   - `charm.land/bubbletea/v2 v2.2.0`
   - `charm.land/bubbles/v2 v2.2.2`
 - 不读写 `/home/acer09/.minimax`。
-- 本机验证只用 `--dry-run`、`status`、`--help`、单元测试和交叉编译,不执行真实升级。
+- 本机验证只用 `--dry-run`、`status`、`--help`、单元测试和交叉编译,不执行真实升级。要验证真实模式的交互接管与升级后校验时,只在 `/tmp` 副本里把注册表 `All` 收窄成假 agent 再跑,绝不碰本机真实 agent。
 
 ## 目录结构
 
@@ -46,6 +46,7 @@ type Opts struct {
     GHProxy  string      // 下载前缀,例如 https://ghfast.top/;为空表示直连
     DryRun   bool        // 只打印将要执行的命令
     Manifest *manifest.Manifest
+    In       io.Reader   // 子进程 stdin;为 nil 时不接,子进程拿不到按键
     Out      io.Writer   // 进度输出
 }
 
@@ -62,12 +63,17 @@ type Agent struct {
     Latest  func(ctx context.Context, o Opts) (string, error)     // 远程最新版本
     Upgrade func(ctx context.Context, o Opts) error               // 升级动作
     Compare func(cur, latest string) State                        // 覆盖默认语义版本比较,给 git 短 sha 用
+    Interactive func(ctx context.Context, o Opts) bool             // 升级这个 agent 是否可能在终端上提问
 }
 ```
 
 `ActionFor` 按探测状态映射升级动作:`StateNotInstalled` → `ActionInstall`(`新装`),`StateUnsupported` → `ActionUnsupported`(`不支持`),`StateUpToDate` 与 `StateUpgradable` → `ActionUpdate`(`更新`),`StateUnknown` → `ActionUnknown`(`未知`,探测失败时不断言是新装还是更新)。
 
 注册表是 `var All = []Agent{...}`,按名字字母序固定。名字即命令行参数。
+
+`UpgradeChecked` 只检查平台支持然后执行升级动作。`UpgradeVerified` 在它之后多一步:除非 `DryRun`,否则重新 `Evaluate` 一次,探测报错返回 `升级后版本探测失败`,状态不是 `StateUpToDate` 返回错误并说明"升级命令已返回成功,但版本没有变化"。这样升级命令退出码 0 却什么都没做的情况(例如没有终端时的 `mcode update`)会被报成失败,而不是报成完成。
+
+`SudoNeedsPassword()` 在非 Windows 上跑 `sudo -n true`,失败才返回 true,用来决定界面要不要把终端交出去。
 
 ## 命令行
 
@@ -93,7 +99,9 @@ upagt --help              帮助
 - `status` 与 `all` 是标志位,与顺序无关,`upagt all status` 列出全部状态;`all` 与具体 agent 同时给出时报错并返回 2,避免静默全量升级。
 - 单个 agent 失败不中断其它 agent,结束时汇总。
 - 显式点名的 agent 即使"已是最新"也会执行一次升级动作,相当于重装修复;`all` 同理。
-- 非交互升级时,每个 agent 在版本行之后打印一行 `动作: <新装|更新|不支持|未知>`;版本查询失败时状态为 `StateUnknown`,仍打印 `动作: 未知`。不支持当前平台的 agent 仍走 `UpgradeChecked` 并计入失败。
+- 非交互升级时,每个 agent 在版本行之后打印一行 `动作: <新装|更新|不支持|未知>`;版本查询失败时状态为 `StateUnknown`,仍打印 `动作: 未知`。不支持当前平台的 agent 仍会被拒绝升级并计入失败。
+- 升级走 `UpgradeVerified`:升级后重新探测版本,探测失败或状态不是"已是最新"都算失败;`--dry-run` 不校验。
+- 全部跑完后打印一行汇总 `完成:成功 x 个,失败 y 个`(演练模式是 `演练结束:…`);有失败时先打印 `N 个 agent 失败。` 再打印汇总行并返回 1。
 
 ## 平台支持
 
@@ -111,7 +119,7 @@ upagt --help              帮助
 
 | name | 当前版本探测 | 最新版本来源 | 升级动作 |
 |---|---|---|---|
-| claude | `claude --version` → `2.1.301 (Claude Code)`,取第一个 token | `https://registry.npmjs.org/@anthropic-ai/claude-code/latest` 的 `version` | `sudo npm install -g @anthropic-ai/claude-code@latest` |
+| claude | `claude --version` → `2.1.301 (Claude Code)`,取第一个 token | `https://registry.npmjs.org/@anthropic-ai/claude-code/latest` 的 `version` | `sudo npm install -g @anthropic-ai/claude-code@latest --allow-scripts=@anthropic-ai/claude-code` |
 | codex | `codex --version` → `codex-cli 0.177.0`,取最后一个 token | npm `@openai/codex` | `sudo npm install -g @openai/codex@latest` |
 | comfyui | `git -C ~/ComfyUI rev-parse --short HEAD` | `git -C ~/ComfyUI ls-remote origin HEAD`,取短 sha(不调用 GitHub API) | `git -C ~/ComfyUI pull`;不是 git 仓库时 clone |
 | dsh | `dsh --version` → `0.2.2-rc.5` | npm `@deepseek-ai/dsh` | `sudo npm install -g @deepseek-ai/dsh@latest` |
@@ -208,6 +216,24 @@ comfyui 用短 sha,不相等即判为"可升级"(无法判断先后)。
 - 没有勾选任何行时按 `enter` 不做任何事。
 - 升级全部结束后保留结果汇总,按 `q` 退出。
 
+渲染:
+
+- 全屏(`View.AltScreen = true`),处理 `tea.WindowSizeMsg`,默认 80x24。
+- 每一行都过 `sanitizeLine`(剥 ANSI 与控制字符)再过 `truncate`,按显示宽度截断成一行,不折行。
+- 显示宽度自己实现:ASCII 1 列;CJK、全角与 emoji 2 列;组合字符、零宽连接符、变体选择符 0 列。界面自己用的 ✓ ✗ · … 保持 1 列。不引入第三方宽度库。
+
+进度与结果:
+
+- `主进度:第 k/n 个 · 成功 x · 失败 y`。
+- `子进度:<spinner 或结果标记> <name> [<动作>] <当前 agent 输出的最后一行>`;运行中前缀是 spinner,结束后是 ✓ / ✗ / ·。
+- 跑完显示汇总行 `完成:成功 x 个,失败 y 个`(演练模式 `演练结束:…`)和逐条结果行。
+- 结果区按终端高度裁剪。预算 `avail = m.height - len(lines) - 2` 在输出 `结果:` 标签之前算,表示整个结果区(标签 + 结果行 + 提示行)可用的行数:`avail >= 2` 时出标签,再用 `selectLogLines(m.log, avail-1)` 选行,放不下时优先保留以 "✗ " 开头的失败行,其余从新到旧补,选中项按原始顺序输出,仍有丢弃时补一行 `… 另有 N 条结果未显示`;`avail == 1` 时不出标签,那一行给失败明细;`avail <= 0` 时整个结果区不输出。汇总计数始终完整。
+
+两条执行路径:
+
+- 流式:不需要交互的 agent 走这条。`opts.Out` 换成按行切分的 `lineWriter`,输出逐行送进界面,缓冲只留最后 5 行;并且必须把 `opts.In` 置 nil,否则子进程会抢按键。
+- 交互:`Interactive` 为真,或 `SudoNeedsPassword()` 为真时走这条。用 `tea.Exec` 把终端交给子进程,`upgradeExecCmd` 实现 `tea.ExecCommand`,`Run()` 里用 `SetStdin` / `SetStdout` 收到的读写器,子进程可以弹提示、用户可以回答,结束后界面自动恢复。`--dry-run` 一律不交互。
+
 ## install.sh
 
 POSIX sh,放在仓库根目录,用法:
@@ -237,6 +263,11 @@ curl -fsSL https://gitee.com/fengzhi09/upagt/raw/main/install.sh | sh
 - 清单解析、合并、平台判定与别名归一的测试。
 - 界面模型测试:空格键切换勾选;`a` 勾选全部可升级;没有勾选时 `enter` 不触发升级。
 - 各 agent 最新版本解析的夹具测试:给一段 npm JSON、GitHub releases JSON、ZCode HTML,断言解析出的版本号和下载地址,不联网。
+- 升级后校验的测试:探测报错、版本没变、平台不支持、`Upgrade` 报错短路、`DryRun` 不校验。
+- 交互判定的测试:mcode 已装与未装、pi 未装与已装、`sudo` 需要密码时强制接管、`DryRun` 一律不接管。
+- 界面渲染测试:全屏与窗口尺寸、逐行按宽度截断、中文与 emoji 的显示宽度、组合字符零宽、列对齐。
+- 结果行按高度裁剪的测试:高度不足时失败行仍在屏上并有 `… 另有 N 条结果未显示`;高度足够时全部显示且没有提示行。
+- 流式路径必须把 `opts.In` 置 nil 的测试。
 
 交付前自己跑一遍并贴出结果:
 

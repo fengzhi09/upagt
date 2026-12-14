@@ -2,16 +2,26 @@
 package tui
 
 import (
-	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"strings"
+	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/fengzhi09/upagt/internal/agent"
+)
+
+const (
+	defaultWidth  = 80
+	defaultHeight = 24
+	maxCurOut     = 5
+	maxLogLines   = 8
 )
 
 type keyMap struct {
@@ -51,10 +61,117 @@ type probeMsg struct {
 	err    error
 }
 
+type runState struct {
+	ch  chan string
+	err error
+}
+
+type outMsg struct {
+	name string
+	line string
+	st   *runState
+}
+
 type upgradeMsg struct {
 	name string
-	out  string
 	err  error
+}
+
+type upgradeExecCmd struct {
+	ctx    context.Context
+	agent  agent.Agent
+	opts   agent.Opts
+	run    func(context.Context, agent.Agent, agent.Opts) error
+	stdin  io.Reader
+	stdout io.Writer
+	stderr io.Writer
+}
+
+var _ tea.ExecCommand = (*upgradeExecCmd)(nil)
+
+func (c *upgradeExecCmd) SetStdin(r io.Reader)  { c.stdin = r }
+func (c *upgradeExecCmd) SetStdout(w io.Writer) { c.stdout = w }
+func (c *upgradeExecCmd) SetStderr(w io.Writer) { c.stderr = w }
+
+func (c *upgradeExecCmd) Run() error {
+	o := c.opts
+	o.In = c.stdin
+	o.Out = c.stdout
+	if c.run != nil {
+		return c.run(c.ctx, c.agent, o)
+	}
+	return c.agent.UpgradeVerified(c.ctx, o)
+}
+
+type lineWriter struct {
+	mu     sync.Mutex
+	ctx    context.Context
+	ch     chan<- string
+	buf    []byte
+	lastCR bool
+}
+
+func newLineWriter(ctx context.Context, ch chan<- string) *lineWriter {
+	return &lineWriter{ctx: ctx, ch: ch}
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	var lines []string
+	for _, b := range p {
+		if b == '\n' {
+			if w.lastCR {
+				w.lastCR = false
+				continue
+			}
+			lines = append(lines, string(w.buf))
+			w.buf = w.buf[:0]
+			continue
+		}
+		if b == '\r' {
+			w.lastCR = true
+			lines = append(lines, string(w.buf))
+			w.buf = w.buf[:0]
+			continue
+		}
+		w.lastCR = false
+		w.buf = append(w.buf, b)
+	}
+	w.mu.Unlock()
+
+	for _, raw := range lines {
+		w.emit(raw)
+	}
+	return len(p), nil
+}
+
+func (w *lineWriter) Flush() {
+	w.mu.Lock()
+	if len(w.buf) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	raw := string(w.buf)
+	w.buf = w.buf[:0]
+	w.lastCR = false
+	w.mu.Unlock()
+
+	w.emit(raw)
+}
+
+func (w *lineWriter) emit(raw string) {
+	line := strings.TrimSpace(sanitizeLine(raw))
+	if line == "" {
+		return
+	}
+	if w.ctx == nil {
+		w.ch <- line
+		return
+	}
+	select {
+	case w.ch <- line:
+	case <-w.ctx.Done():
+	}
 }
 
 // Model is the interface state.
@@ -64,10 +181,28 @@ type Model struct {
 	rows    []row
 	cursor  int
 	pending int
-	running bool
-	queue   []string
-	log     []string
-	spin    spinner.Model
+	width   int
+	height  int
+
+	running   bool
+	queue     []string
+	total     int
+	done      int
+	ok        int
+	fail      int
+	curName   string
+	curAction agent.Action
+	curOut    []string
+	lastErr   error
+	log       []string
+
+	spin   spinner.Model
+	cancel context.CancelFunc
+
+	lookup            func(string) (agent.Agent, bool)
+	runUpgrade        func(context.Context, agent.Agent, agent.Opts) error
+	sudoNeedsPassword func() bool
+	execFn            func(tea.ExecCommand, tea.ExecCallback) tea.Cmd
 }
 
 // New builds a model for the given agents.
@@ -77,12 +212,50 @@ func New(agents []agent.Agent, opts agent.Opts) Model {
 		rows = append(rows, row{name: a.Name, desc: a.Desc, state: agent.StateUnknown})
 	}
 	return Model{
-		agents:  agents,
-		opts:    opts,
-		rows:    rows,
-		pending: len(agents),
-		spin:    spinner.New(spinner.WithSpinner(spinner.Dot)),
+		agents:            agents,
+		opts:              opts,
+		rows:              rows,
+		pending:           len(agents),
+		width:             defaultWidth,
+		height:            defaultHeight,
+		spin:              spinner.New(spinner.WithSpinner(spinner.Dot)),
+		lookup:            agent.Lookup,
+		runUpgrade:        defaultUpgrade,
+		sudoNeedsPassword: agent.SudoNeedsPassword,
+		execFn:            tea.Exec,
 	}
+}
+
+func defaultUpgrade(ctx context.Context, a agent.Agent, o agent.Opts) error {
+	return a.UpgradeVerified(ctx, o)
+}
+
+func (m Model) lookupFn() func(string) (agent.Agent, bool) {
+	if m.lookup != nil {
+		return m.lookup
+	}
+	return agent.Lookup
+}
+
+func (m Model) runUpgradeFn() func(context.Context, agent.Agent, agent.Opts) error {
+	if m.runUpgrade != nil {
+		return m.runUpgrade
+	}
+	return defaultUpgrade
+}
+
+func (m Model) sudoNeedsPasswordFn() func() bool {
+	if m.sudoNeedsPassword != nil {
+		return m.sudoNeedsPassword
+	}
+	return agent.SudoNeedsPassword
+}
+
+func (m Model) execCmdFn() func(tea.ExecCommand, tea.ExecCallback) tea.Cmd {
+	if m.execFn != nil {
+		return m.execFn
+	}
+	return tea.Exec
 }
 
 // Init starts the spinner and probes every agent concurrently.
@@ -101,17 +274,72 @@ func (m Model) probe(a agent.Agent) tea.Cmd {
 	}
 }
 
-func (m Model) upgrade(name string) tea.Cmd {
-	return func() tea.Msg {
-		a, ok := agent.Lookup(name)
-		if !ok {
+func (m Model) needsInteractive(ctx context.Context, a agent.Agent, o agent.Opts) bool {
+	if o.DryRun {
+		return false
+	}
+	if a.Interactive != nil && a.Interactive(ctx, o) {
+		return true
+	}
+	return m.sudoNeedsPasswordFn()()
+}
+
+func (m Model) launchUpgrade(name string) (Model, tea.Cmd) {
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
+	}
+	a, ok := m.lookupFn()(name)
+	if !ok {
+		return m, func() tea.Msg {
 			return upgradeMsg{name: name, err: fmt.Errorf("未知 agent: %s", name)}
 		}
-		var buf bytes.Buffer
-		o := m.opts
-		o.Out = &buf
-		err := a.UpgradeChecked(context.Background(), o)
-		return upgradeMsg{name: name, out: buf.String(), err: err}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+	if m.needsInteractive(ctx, a, m.opts) {
+		execCmd := &upgradeExecCmd{
+			ctx:   ctx,
+			agent: a,
+			opts:  m.opts,
+			run:   m.runUpgradeFn(),
+		}
+		return m, m.execCmdFn()(execCmd, func(err error) tea.Msg {
+			return upgradeMsg{name: name, err: err}
+		})
+	}
+	return m, m.startStream(ctx, a, m.opts)
+}
+
+func (m Model) startStream(ctx context.Context, a agent.Agent, opts agent.Opts) tea.Cmd {
+	run := m.runUpgradeFn()
+	return func() tea.Msg {
+		st := &runState{ch: make(chan string, 64)}
+		go func() {
+			lw := newLineWriter(ctx, st.ch)
+			o := opts
+			o.In = nil
+			o.Out = lw
+			err := run(ctx, a, o)
+			lw.Flush()
+			st.err = err
+			close(st.ch)
+		}()
+		return readNext(a.Name, st)
+	}
+}
+
+func readNext(name string, st *runState) tea.Msg {
+	line, ok := <-st.ch
+	if !ok {
+		return upgradeMsg{name: name, err: st.err}
+	}
+	return outMsg{name: name, line: line, st: st}
+}
+
+func waitOutput(name string, st *runState) tea.Cmd {
+	return func() tea.Msg {
+		return readNext(name, st)
 	}
 }
 
@@ -123,11 +351,18 @@ func (m Model) refresh() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// Update handles keys, probe results and upgrade results.
+// Update handles keys, window resizes, probe results, streaming output and upgrade results.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
 	case tea.KeyPressMsg:
 		if key.Matches(msg, keys.Quit) {
+			if m.cancel != nil {
+				m.cancel()
+				m.cancel = nil
+			}
 			return m, tea.Quit
 		}
 		if m.running {
@@ -165,27 +400,64 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.pending > 0 {
 			m.pending--
 		}
+	case outMsg:
+		if !m.running || (m.curName != "" && msg.name != m.curName) {
+			return m, nil
+		}
+		if m.curName == "" {
+			m.curName = msg.name
+			m.curAction = m.actionFor(msg.name)
+		}
+		line := strings.TrimSpace(sanitizeLine(msg.line))
+		if line != "" {
+			m.curOut = append(m.curOut, line)
+			if len(m.curOut) > maxCurOut {
+				m.curOut = m.curOut[len(m.curOut)-maxCurOut:]
+			}
+		}
+		if msg.st != nil {
+			return m, waitOutput(msg.name, msg.st)
+		}
+		return m, nil
 	case upgradeMsg:
 		act := m.actionFor(msg.name)
+		if msg.name == m.curName && m.curAction != agent.ActionUnknown {
+			act = m.curAction
+		}
 		line := fmt.Sprintf("✓ %s [%s] 完成", msg.name, act)
 		if m.opts.DryRun {
 			line = fmt.Sprintf("· %s [%s] 演练结束,未执行", msg.name, act)
 		}
 		if msg.err != nil {
-			line = fmt.Sprintf("✗ %s [%s] 失败: %v", msg.name, act, msg.err)
+			line = fmt.Sprintf("✗ %s [%s] 失败: %s", msg.name, act, strings.TrimSpace(sanitizeLine(msg.err.Error())))
 		}
 		m.log = append(m.log, line)
-		if out := strings.TrimSpace(msg.out); out != "" {
-			for _, l := range tail(strings.Split(out, "\n"), 6) {
-				m.log = append(m.log, "    "+l)
-			}
+		m.done++
+		if msg.err != nil {
+			m.fail++
+		} else {
+			m.ok++
 		}
+		m.lastErr = msg.err
+
 		if len(m.queue) > 0 {
 			next := m.queue[0]
 			m.queue = m.queue[1:]
-			return m, m.upgrade(next)
+			m.curName = next
+			m.curAction = m.actionFor(next)
+			m.curOut = nil
+			m.lastErr = nil
+			return m.launchUpgrade(next)
 		}
 		m.running = false
+		if m.cancel != nil {
+			m.cancel()
+			m.cancel = nil
+		}
+		if m.curName == "" {
+			m.curName = msg.name
+			m.curAction = act
+		}
 		m.pending = len(m.agents)
 		for i := range m.rows {
 			m.rows[i].selected = false
@@ -224,9 +496,17 @@ func (m Model) start() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.running = true
+	m.total = len(queue)
+	m.done = 0
+	m.ok = 0
+	m.fail = 0
 	m.log = nil
+	m.curOut = nil
+	m.lastErr = nil
 	m.queue = queue[1:]
-	return m, m.upgrade(queue[0])
+	m.curName = queue[0]
+	m.curAction = m.actionFor(queue[0])
+	return m.launchUpgrade(queue[0])
 }
 
 func (m Model) actionFor(name string) agent.Action {
@@ -238,18 +518,214 @@ func (m Model) actionFor(name string) agent.Action {
 	return agent.ActionUnknown
 }
 
-func tail(lines []string, n int) []string {
-	if len(lines) <= n {
-		return lines
+func (m Model) resultMark(err error) string {
+	if err != nil {
+		return "✗"
 	}
-	return lines[len(lines)-n:]
+	if m.opts.DryRun {
+		return "·"
+	}
+	return "✓"
 }
 
-// View renders the table, the progress log and the key help.
-func (m Model) View() tea.View {
+func selectLogLines(logs []string, limit int) (shown []string, omitted int, showNotice bool) {
+	if limit <= 0 || len(logs) == 0 {
+		return nil, len(logs), false
+	}
+	if len(logs) <= limit {
+		return logs, 0, false
+	}
+	keep := limit - 1
+	showNotice = true
+	if limit == 1 {
+		keep = 1
+		showNotice = false
+	}
+	picked := make([]bool, len(logs))
+	count := 0
+	for i, line := range logs {
+		if count >= keep {
+			break
+		}
+		if strings.HasPrefix(line, "✗ ") {
+			picked[i] = true
+			count++
+		}
+	}
+	for i := len(logs) - 1; i >= 0 && count < keep; i-- {
+		if !picked[i] {
+			picked[i] = true
+			count++
+		}
+	}
+	shown = make([]string, 0, count)
+	for i, line := range logs {
+		if picked[i] {
+			shown = append(shown, line)
+		}
+	}
+	return shown, len(logs) - len(shown), showNotice
+}
+
+func runeWidth(r rune) int {
+	if r >= 0x20 && r < 0x7f {
+		return 1
+	}
+	switch {
+	case r == 0x200B || r == 0x200C || r == 0x200D || r == 0x2060 || r == 0xFEFF,
+		r >= 0x0300 && r <= 0x036F,
+		r >= 0xFE00 && r <= 0xFE0F,
+		unicode.Is(unicode.Mn, r),
+		unicode.Is(unicode.Me, r):
+		return 0
+	case r >= 0x1100 && r <= 0x115F,
+		r >= 0x231A && r <= 0x231B,
+		r >= 0x2329 && r <= 0x232A,
+		r >= 0x23E9 && r <= 0x23EC,
+		r == 0x23F0 || r == 0x23F3,
+		r >= 0x25FD && r <= 0x25FE,
+		r >= 0x2614 && r <= 0x2615,
+		r >= 0x2648 && r <= 0x2653,
+		r == 0x267F || r == 0x2693 || r == 0x26A1,
+		r >= 0x26AA && r <= 0x26AB,
+		r >= 0x26BD && r <= 0x26BE,
+		r >= 0x26C4 && r <= 0x26C5,
+		r == 0x26CE || r == 0x26D4 || r == 0x26EA,
+		r >= 0x26F2 && r <= 0x26F3,
+		r == 0x26F5 || r == 0x26FA || r == 0x26FD,
+		r == 0x2705,
+		r >= 0x270A && r <= 0x270B,
+		r == 0x2728 || r == 0x274C || r == 0x274E,
+		r >= 0x2753 && r <= 0x2755,
+		r == 0x2757,
+		r >= 0x2795 && r <= 0x2797,
+		r == 0x27B0 || r == 0x27BF,
+		r >= 0x2B1B && r <= 0x2B1C,
+		r == 0x2B50 || r == 0x2B55,
+		r >= 0x2E80 && r <= 0xA4CF,
+		r >= 0xAC00 && r <= 0xD7A3,
+		r >= 0xF900 && r <= 0xFAFF,
+		r >= 0xFE10 && r <= 0xFE19,
+		r >= 0xFE30 && r <= 0xFE6F,
+		r >= 0xFF00 && r <= 0xFF60,
+		r >= 0xFFE0 && r <= 0xFFE6,
+		r >= 0x1F000 && r <= 0x1FAFF,
+		r >= 0x20000 && r <= 0x3FFFD:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func displayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += runeWidth(r)
+	}
+	return w
+}
+
+func truncate(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if displayWidth(s) <= width {
+		return s
+	}
+	limit := width - 1
 	var b strings.Builder
-	b.WriteString("upagt — 选择要升级的 agent\n\n")
-	fmt.Fprintf(&b, "    %-9s %-18s %-18s %s\n", "NAME", "当前版本", "最新版本", "状态")
+	w := 0
+	for _, r := range s {
+		rw := runeWidth(r)
+		if w+rw > limit {
+			break
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	b.WriteRune('…')
+	return b.String()
+}
+
+func padCell(s string, width int) string {
+	s = truncate(s, width)
+	if pad := width - displayWidth(s); pad > 0 {
+		return s + strings.Repeat(" ", pad)
+	}
+	return s
+}
+
+func sanitizeLine(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			i = skipEscape(s, i)
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r == '\t' || r == '\r' || r == '\n' {
+			b.WriteByte(' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func skipEscape(s string, i int) int {
+	n := len(s)
+	if i+1 >= n {
+		return n
+	}
+	switch s[i+1] {
+	case '[':
+		j := i + 2
+		for j < n {
+			if s[j] >= 0x40 && s[j] <= 0x7e {
+				return j + 1
+			}
+			j++
+		}
+		return n
+	case ']':
+		j := i + 2
+		for j < n {
+			if s[j] == 0x07 {
+				return j + 1
+			}
+			if s[j] == 0x1b && j+1 < n && s[j+1] == '\\' {
+				return j + 2
+			}
+			j++
+		}
+		return n
+	default:
+		return i + 2
+	}
+}
+
+// View renders the full-screen table, progress lines, results and key help.
+func (m Model) View() tea.View {
+	var lines []string
+	add := func(s string) {
+		lines = append(lines, truncate(sanitizeLine(s), m.width))
+	}
+
+	add("upagt — 选择要升级的 agent")
+	add("")
+	add(fmt.Sprintf("      %s %s %s %s",
+		padCell("NAME", 9),
+		padCell("当前版本", 18),
+		padCell("最新版本", 18),
+		"状态",
+	))
+
+	spin := strings.TrimSpace(m.spin.View())
 	for i, r := range m.rows {
 		mark := " "
 		if r.selected {
@@ -266,21 +742,76 @@ func (m Model) View() tea.View {
 		if latest == "" {
 			latest = "-"
 			if m.pending > 0 {
-				latest = m.spin.View()
+				latest = spin
 			}
 		}
-		fmt.Fprintf(&b, "%s[%s] %-9s %-18s %-18s %s\n", cursor, mark, r.name, cur, latest, r.state)
+		add(fmt.Sprintf("%s[%s] %s %s %s %s",
+			cursor, mark,
+			padCell(r.name, 9),
+			padCell(cur, 18),
+			padCell(latest, 18),
+			r.state,
+		))
 	}
-	b.WriteString("\n")
+
+	add("")
+	if m.total > 0 {
+		k := m.done + 1
+		if k > m.total {
+			k = m.total
+		}
+		add(fmt.Sprintf("主进度:第 %d/%d 个 · 成功 %d · 失败 %d", k, m.total, m.ok, m.fail))
+	}
+	if (m.running || m.total > 0) && m.curName != "" {
+		prefix := spin
+		if !m.running {
+			prefix = m.resultMark(m.lastErr)
+		}
+		sub := fmt.Sprintf("子进度:%s %s [%s]", prefix, m.curName, m.curAction)
+		if len(m.curOut) > 0 {
+			sub += " " + m.curOut[len(m.curOut)-1]
+		}
+		add(sub)
+	}
 	if m.running {
-		b.WriteString("正在升级...\n")
-	} else if len(m.log) > 0 {
-		b.WriteString("结果:\n")
+		for _, l := range m.curOut {
+			add("  " + l)
+		}
+	} else if m.total > 0 {
+		label := "完成"
+		if m.opts.DryRun {
+			label = "演练结束"
+		}
+		add(fmt.Sprintf("%s:成功 %d 个,失败 %d 个", label, m.ok, m.fail))
 	}
-	for _, line := range tail(m.log, 8) {
-		b.WriteString(line + "\n")
+
+	if len(m.log) > 0 {
+		avail := maxLogLines
+		if m.height > 0 {
+			avail = m.height - len(lines) - 2
+		}
+		switch {
+		case avail >= 2:
+			add("结果:")
+			shown, omitted, showNotice := selectLogLines(m.log, avail-1)
+			for _, line := range shown {
+				add(line)
+			}
+			if showNotice {
+				add(fmt.Sprintf("… 另有 %d 条结果未显示", omitted))
+			}
+		case avail == 1:
+			shown, _, _ := selectLogLines(m.log, 1)
+			for _, line := range shown {
+				add(line)
+			}
+		}
 	}
-	b.WriteString("\n")
-	b.WriteString("↑/↓ 移动   空格 勾选   a 全选可升级   r 重新查询   enter 开始升级   q 退出\n")
-	return tea.NewView(b.String())
+
+	add("")
+	add("↑/↓ 移动   空格 勾选   a 全选可升级   r 重新查询   enter 开始升级   q 退出")
+
+	v := tea.NewView(strings.Join(lines, "\n"))
+	v.AltScreen = true
+	return v
 }

@@ -16,6 +16,7 @@ var mcodeAgent = Agent{
 		}
 		return npmLatest(ctx, "@minimax-ai/code")
 	},
+	Interactive: func(ctx context.Context, o Opts) bool { return !o.DryRun && have("mcode") },
 	Upgrade: func(ctx context.Context, o Opts) error {
 		if !have("mcode") {
 			if runtime.GOOS == "windows" {

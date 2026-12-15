@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -156,4 +158,105 @@ func TestUpgradeAgentsSummaryAndVerification(t *testing.T) {
 			t.Fatalf("演练模式结尾应打印演练结束汇总,实际:\n%s", out)
 		}
 	})
+}
+
+// captureStdout collects what the function prints on the standard output.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	collected := make(chan string, 1)
+	go func() {
+		var b bytes.Buffer
+		io.Copy(&b, r)
+		collected <- b.String()
+	}()
+	fn()
+	w.Close()
+	os.Stdout = old
+	return <-collected
+}
+
+// "all" must not fail for good because the manifest has no entry for the current platform.
+func TestUpgradeAllSkipsUnsupportedAgents(t *testing.T) {
+	cur := "1.0.0"
+	okAgent := agent.Agent{
+		Name:    "ok-agent",
+		Current: func(context.Context) (string, error) { return cur, nil },
+		Latest:  func(context.Context, agent.Opts) (string, error) { return "2.0.0", nil },
+		Upgrade: func(context.Context, agent.Opts) error { cur = "2.0.0"; return nil },
+	}
+	unsupAgent := agent.Agent{
+		Name:    "unsup-agent",
+		Current: func(context.Context) (string, error) { return "1.0.0", nil },
+		Latest:  func(context.Context, agent.Opts) (string, error) { return "2.0.0", nil },
+		Upgrade: func(context.Context, agent.Opts) error { return nil },
+	}
+	m := &manifest.Manifest{Agents: map[string]manifest.Entry{
+		"unsup-agent": {Platforms: []string{"plan9/amd64"}},
+	}}
+	var buf bytes.Buffer
+	code := upgradeAll([]agent.Agent{okAgent, unsupAgent}, agent.Opts{Manifest: m, Out: &buf})
+	if code != 0 {
+		t.Fatalf("all 跳过不支持的条目后退出码应为 0,实际 %d,输出:\n%s", code, buf.String())
+	}
+	out := buf.String()
+	if !strings.Contains(out, "跳过 unsup-agent") {
+		t.Fatalf("输出应说明跳过了哪些 agent,实际:\n%s", out)
+	}
+	if strings.Contains(out, "unsup-agent 失败") {
+		t.Fatalf("跳过的 agent 不应计为失败,实际:\n%s", out)
+	}
+	if strings.Contains(out, "=== unsup-agent ===") {
+		t.Fatalf("跳过的 agent 不应被升级,实际:\n%s", out)
+	}
+	if !strings.Contains(out, "完成:成功 1 个,失败 0 个") {
+		t.Fatalf("汇总只应统计真正处理的 agent,实际:\n%s", out)
+	}
+}
+
+// An agent named explicitly still reports the error and counts as a failure.
+func TestUpgradeNamedUnsupportedAgentStillFails(t *testing.T) {
+	m := &manifest.Manifest{Agents: map[string]manifest.Entry{
+		"kimi-desktop": {Platforms: []string{"plan9/amd64"}},
+	}}
+	var buf bytes.Buffer
+	code := upgrade([]string{"kimi-desktop"}, agent.Opts{Manifest: m, Out: &buf, DryRun: true})
+	if code != 1 {
+		t.Fatalf("显式点名不支持的 agent 时退出码应为 1,实际 %d,输出:\n%s", code, buf.String())
+	}
+	out := buf.String()
+	if !strings.Contains(out, "不支持当前平台") {
+		t.Fatalf("输出应说明该 agent 不支持当前平台,实际:\n%s", out)
+	}
+	if !strings.Contains(out, "失败 1 个") {
+		t.Fatalf("显式点名的 agent 应计为失败,实际:\n%s", out)
+	}
+}
+
+// When the latest version cannot be read, the status column says the latest
+// is unknown, not that the query failed.
+func TestPrintStatusShowsLatestUnknown(t *testing.T) {
+	a := agent.Agent{
+		Name:    "chatgpt",
+		Current: func(context.Context) (string, error) { return "1.2.3", nil },
+		Latest:  func(context.Context, agent.Opts) (string, error) { return "", agent.ErrLatestUnknown },
+	}
+	m := &manifest.Manifest{Agents: map[string]manifest.Entry{}, Source: "测试清单"}
+	out := captureStdout(t, func() {
+		printStatus([]agent.Agent{a}, agent.Opts{Manifest: m})
+	})
+	if !strings.Contains(out, "最新未知") {
+		t.Fatalf("最新版本未知的 agent 应显示最新未知,实际:\n%s", out)
+	}
+	if strings.Contains(out, "查询失败") {
+		t.Fatalf("最新版本未知的 agent 不应显示查询失败,实际:\n%s", out)
+	}
+	if !strings.Contains(out, "1.2.3") {
+		t.Fatalf("最新版本未知时仍应显示已安装版本,实际:\n%s", out)
+	}
 }

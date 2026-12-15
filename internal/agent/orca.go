@@ -183,7 +183,7 @@ var orcaAgent = Agent{
 			}
 			url = u
 		}
-		if runtimeGOOS() != "windows" && processRunning("/opt/Orca/orca-ide") {
+		if runtimeGOOS() != "windows" && processRunningFn("/opt/Orca/orca-ide") {
 			fmt.Fprintln(o.Out, "提示:Orca 正在运行,安装完成后需要重启应用。")
 		}
 		return installAsset(ctx, o, url)

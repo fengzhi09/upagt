@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -153,17 +154,13 @@ func run(args []string) int {
 	if o.status {
 		return showStatus(o.names, o.all, opts)
 	}
-	names := o.names
 	if o.all {
-		names = make([]string, 0, len(agent.All))
-		for _, a := range agent.All {
-			names = append(names, a.Name)
-		}
+		return upgradeAll(agent.All, opts)
 	}
-	if len(names) == 0 {
+	if len(o.names) == 0 {
 		return runTUI(opts)
 	}
-	return upgrade(names, opts)
+	return upgrade(o.names, opts)
 }
 
 // loadManifest resolves the manifest: an explicit source wins, otherwise the
@@ -217,17 +214,50 @@ func showStatus(names []string, all bool, opts agent.Opts) int {
 			agents = append(agents, a)
 		}
 	}
+	return printStatus(agents, opts)
+}
+
+// printStatus prints the version table. An agent whose latest version has no
+// query interface shows "最新未知" instead of a failed query: the agent is
+// installed, only the newest version cannot be read.
+func printStatus(agents []agent.Agent, opts agent.Opts) int {
 	fmt.Printf("清单: %s\n", opts.Manifest.Source)
-	fmt.Printf("%-10s %-18s %-18s %s\n", "NAME", "当前版本", "最新版本", "状态")
+	fmt.Printf("%-16s %-22s %-22s %s\n", "NAME", "当前版本", "最新版本", "状态")
 	for _, a := range agents {
 		cur, latest, st, err := agent.Evaluate(context.Background(), a, opts)
 		if err != nil {
-			fmt.Printf("%-10s %-18s %-18s %s (%v)\n", a.Name, orDash(cur), orDash(latest), st, err)
+			if errors.Is(err, agent.ErrLatestUnknown) {
+				fmt.Printf("%-16s %-22s %-22s %s\n", a.Name, orDash(cur), orDash(latest), "最新未知")
+				continue
+			}
+			fmt.Printf("%-16s %-22s %-22s %s (%v)\n", a.Name, orDash(cur), orDash(latest), st, err)
 			continue
 		}
-		fmt.Printf("%-10s %-18s %-18s %s\n", a.Name, orDash(cur), orDash(latest), st)
+		fmt.Printf("%-16s %-22s %-22s %s\n", a.Name, orDash(cur), orDash(latest), st)
 	}
 	return 0
+}
+
+// upgradeAll upgrades every agent of the list, minus the ones the
+// manifest rules out on this platform. A skipped agent is not a failure: the
+// user asked for all of them, not for that one by name.
+func upgradeAll(agents []agent.Agent, opts agent.Opts) int {
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	supported := make([]agent.Agent, 0, len(agents))
+	var skipped []string
+	for _, a := range agents {
+		if !a.Supported(opts) {
+			skipped = append(skipped, a.Name)
+			continue
+		}
+		supported = append(supported, a)
+	}
+	if len(skipped) > 0 {
+		fmt.Fprintf(opts.Out, "跳过 %s:当前平台 %s 不支持\n", strings.Join(skipped, " "), agent.Platform())
+	}
+	return upgradeAgents(supported, opts)
 }
 
 func upgrade(names []string, opts agent.Opts) int {

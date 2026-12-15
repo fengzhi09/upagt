@@ -105,7 +105,22 @@ type Agent struct {
 }
 
 // All is the registry, ordered by name.
-var All = []Agent{claudeAgent, codexAgent, comfyuiAgent, dshAgent, kimiAgent, mcodeAgent, orcaAgent, piAgent, zcodeAgent}
+var All = []Agent{
+	chatgptAgent,
+	claudeAgent,
+	claudeDesktopAgent,
+	codexAgent,
+	comfyuiAgent,
+	comfyuiDesktopAgent,
+	dshAgent,
+	kimiAgent,
+	kimiDesktopAgent,
+	mcodeAgent,
+	mcodeDesktopAgent,
+	orcaAgent,
+	piAgent,
+	zcodeAgent,
+}
 
 // Lookup finds an agent by its command-line name.
 func Lookup(name string) (Agent, bool) {
@@ -148,6 +163,10 @@ func (a Agent) UpgradeVerified(ctx context.Context, o Opts) error {
 	}
 	cur, latest, st, err := Evaluate(ctx, a, o)
 	if err != nil {
+		if errors.Is(err, ErrLatestUnknown) {
+			fmt.Fprintf(o.Out, "提示:%s 没有可查询的最新版本接口,已按官方渠道安装最新包,当前版本 %s\n", a.Name, versionOrDash(cur))
+			return nil
+		}
 		return fmt.Errorf("升级后版本探测失败: %w", err)
 	}
 	if st != StateUpToDate {
@@ -197,8 +216,10 @@ func Evaluate(ctx context.Context, a Agent, o Opts) (cur, latest string, st Stat
 	return cur, latest, semverState(cur, latest), nil
 }
 
+// semverState compares two versions with the epoch and semantic-version
+// rules.
 func semverState(cur, latest string) State {
-	cmp, ok := ver.CompareStrings(cur, latest)
+	cmp, ok := epochCompare(cur, latest)
 	if !ok {
 		return StateUnknown
 	}

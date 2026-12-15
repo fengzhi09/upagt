@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -130,6 +131,67 @@ func TestSemverState(t *testing.T) {
 	}
 }
 
+// A version with an epoch compares the epoch first, and the rest of the
+// version when the epochs are equal.
+func TestSemverStateWithEpoch(t *testing.T) {
+	cases := []struct {
+		cur, latest string
+		want        State
+	}{
+		{"1:1.2.3", "1:1.2.4", StateUpgradable},
+		{"1:1.2.4", "1:1.2.3", StateUpToDate},
+		{"1:2.0.0", "2.0.1", StateUpToDate},
+		{"2.0.1", "1:2.0.0", StateUpgradable},
+		{"1:1.2.3", "1:1.2.3", StateUpToDate},
+		{"1.0.0", "1.0.0", StateUpToDate},
+		{"1:1.2.3", "1:1.2.3", StateUpToDate},
+		{"1:abc", "1:abc", StateUnknown},
+		{"1:x.y", "1:a.b", StateUnknown},
+		{"abc", "1.0.0", StateUnknown},
+	}
+	for _, c := range cases {
+		if got := semverState(c.cur, c.latest); got != c.want {
+			t.Errorf("semverState(%q, %q) = %v, want %v", c.cur, c.latest, got, c.want)
+		}
+	}
+}
+
+// installedVersion has to follow the test hook for the platform, otherwise
+// the darwin and windows branches are never reached.
+func TestInstalledVersionFollowsPlatform(t *testing.T) {
+	ctx := context.Background()
+	appName := "upagt-no-such-app"
+
+	bin := t.TempDir()
+	script := filepath.Join(bin, "dpkg-query")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho 1.2.3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	old := runtimeGOOS
+	t.Cleanup(func() { runtimeGOOS = old })
+
+	runtimeGOOS = func() string { return "darwin" }
+	if _, err := installedVersion(ctx, "upagt-no-such-pkg", appName); !errors.Is(err, ErrNotInstalled) {
+		t.Fatalf("darwin 上没有该应用时应返回 ErrNotInstalled,实际 %v", err)
+	}
+
+	runtimeGOOS = func() string { return "windows" }
+	if _, err := installedVersion(ctx, "upagt-no-such-pkg", appName); !errors.Is(err, ErrNotInstalled) {
+		t.Fatalf("windows 上没有该应用时应返回 ErrNotInstalled,实际 %v", err)
+	}
+
+	runtimeGOOS = func() string { return "linux" }
+	got, err := installedVersion(ctx, "upagt-no-such-pkg", appName)
+	if err != nil {
+		t.Fatalf("linux 分支应走 dpkg-query: %v", err)
+	}
+	if got != "1.2.3" {
+		t.Fatalf("linux 分支应读到 dpkg-query 的版本,实际 %q", got)
+	}
+}
+
 func TestProxiedOnlyForGitHubDownloads(t *testing.T) {
 	o := Opts{GHProxy: "https://ghfast.top"}
 	if got := proxied(o, "https://github.com/x/y.deb"); got != "https://ghfast.top/https://github.com/x/y.deb" {
@@ -147,7 +209,7 @@ func TestProxiedOnlyForGitHubDownloads(t *testing.T) {
 }
 
 func TestRegistryIsSortedAndComplete(t *testing.T) {
-	want := []string{"claude", "codex", "comfyui", "dsh", "kimi", "mcode", "orca", "pi", "zcode"}
+	want := []string{"chatgpt", "claude", "claude-desktop", "codex", "comfyui", "comfyui-desktop", "dsh", "kimi", "kimi-desktop", "mcode", "mcode-desktop", "orca", "pi", "zcode"}
 	if len(All) != len(want) {
 		t.Fatalf("注册表有 %d 个 agent,应为 %d 个", len(All), len(want))
 	}
@@ -161,6 +223,220 @@ func TestRegistryIsSortedAndComplete(t *testing.T) {
 	}
 	if _, ok := Lookup("hermes"); ok {
 		t.Fatal("hermes 不应再出现在注册表里")
+	}
+}
+
+func TestDesktopAgentsAreRegistered(t *testing.T) {
+	for _, name := range []string{"chatgpt", "claude-desktop", "comfyui-desktop", "kimi-desktop", "mcode-desktop"} {
+		a, ok := Lookup(name)
+		if !ok {
+			t.Fatalf("Lookup(%s) 失败", name)
+		}
+		if a.Current == nil || a.Latest == nil || a.Upgrade == nil {
+			t.Fatalf("%s 缺少探测或升级函数", name)
+		}
+	}
+}
+
+// TestChatgptAndClaudeDesktopPlatforms checks that the two apt based
+// desktop entries declare six platforms and that the manifest agrees with
+// the registry.
+func TestChatgptAndClaudeDesktopPlatforms(t *testing.T) {
+	m := readManifestFile(t)
+	six := []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"}
+	for _, name := range []string{"chatgpt", "claude-desktop"} {
+		a, ok := Lookup(name)
+		if !ok {
+			t.Fatalf("找不到 %s", name)
+		}
+		entry, ok := m.Agents[name]
+		if !ok {
+			t.Fatalf("agents.json 里没有 %s", name)
+		}
+		if len(entry.Platforms) != len(six) {
+			t.Errorf("%s 在 agents.json 里有 %d 个平台,应为 %d 个", name, len(entry.Platforms), len(six))
+		}
+		for _, p := range six {
+			if ok, _ := m.Supports(name, p); !ok {
+				t.Errorf("%s 在 %s 上应当支持", name, p)
+			}
+		}
+		listed := false
+		for _, p := range six {
+			if p == Platform() {
+				listed = true
+			}
+		}
+		if got := a.Supported(Opts{Manifest: m}); got != listed {
+			t.Errorf("%s 在 %s 上的 Supported = %v,应为 %v", name, Platform(), got, listed)
+		}
+	}
+}
+
+func TestDesktopAgentAptRepos(t *testing.T) {
+	dir := t.TempDir()
+	oldEtc, oldKeyring := aptEtcDir, aptKeyringDir
+	aptEtcDir = filepath.Join(dir, "etc")
+	aptKeyringDir = filepath.Join(dir, "keyrings")
+	t.Cleanup(func() { aptEtcDir, aptKeyringDir = oldEtc, oldKeyring })
+
+	repo := claudeDesktopRepo()
+	if repo.KeyPath != filepath.Join(aptKeyringDir, "claude-desktop-archive-keyring.asc") {
+		t.Errorf("KeyPath = %q", repo.KeyPath)
+	}
+	if repo.ListPath != filepath.Join(aptEtcDir, "sources.list.d", "claude-desktop.list") {
+		t.Errorf("ListPath = %q", repo.ListPath)
+	}
+	if repo.Package != "claude-desktop" {
+		t.Errorf("Package = %q", repo.Package)
+	}
+	if repo.Fingerprint != "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE" {
+		t.Errorf("Fingerprint = %q", repo.Fingerprint)
+	}
+	if repo.KeyURL != "https://downloads.claude.ai/claude-desktop/key.asc" {
+		t.Errorf("KeyURL = %q", repo.KeyURL)
+	}
+	if chatgptRepo.KeyURL != "" {
+		t.Errorf("chatgpt 的 deb 自带签名源,KeyURL 应为空,实际 %q", chatgptRepo.KeyURL)
+	}
+	if chatgptRepo.Package != "chatgpt" {
+		t.Errorf("chatgpt Package = %q", chatgptRepo.Package)
+	}
+	want := "https://persistent.oaistatic.com/codex-app-prod/linux/deb/dists/stable/main/binary-amd64/Packages"
+	if got := aptIndexURL(chatgptRepo, "amd64"); got != want {
+		t.Errorf("chatgpt 索引地址 = %q,应为 %q", got, want)
+	}
+}
+
+// readManifestFile parses the agents.json that ships with the repository.
+func readManifestFile(t *testing.T) *manifest.Manifest {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join("..", "..", "agents.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Parse(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// TestRegistryMatchesManifest keeps the registry and the platform matrix from
+// drifting apart.
+func TestRegistryMatchesManifest(t *testing.T) {
+	m := readManifestFile(t)
+	for _, a := range All {
+		if _, ok := m.Agents[a.Name]; !ok {
+			t.Errorf("注册表里的 %s 在 agents.json 里没有条目", a.Name)
+		}
+	}
+	for name := range m.Agents {
+		if _, ok := Lookup(name); !ok {
+			t.Errorf("agents.json 里的 %s 在注册表里没有条目", name)
+		}
+	}
+}
+
+// TestDownloadDesktopPlatforms checks that the three download desktop entries
+// declare the platforms they really ship and that every declared platform
+// outside Linux has an install package.
+func TestDownloadDesktopPlatforms(t *testing.T) {
+	m := readManifestFile(t)
+	cases := []struct {
+		name        string
+		supported   []string
+		unsupported []string
+	}{
+		{
+			name:      "chatgpt",
+			supported: []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"},
+		},
+		{
+			name:      "claude-desktop",
+			supported: []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"},
+		},
+		{
+			name:        "comfyui-desktop",
+			supported:   []string{"linux/amd64", "linux/arm64", "darwin/arm64", "windows/amd64", "windows/arm64"},
+			unsupported: []string{"darwin/amd64"},
+		},
+		{
+			name:        "kimi-desktop",
+			supported:   []string{"linux/amd64", "darwin/amd64", "darwin/arm64", "windows/amd64"},
+			unsupported: []string{"linux/arm64", "windows/arm64"},
+		},
+		{
+			name:        "mcode-desktop",
+			supported:   []string{"darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"},
+			unsupported: []string{"linux/amd64", "linux/arm64"},
+		},
+	}
+	for _, c := range cases {
+		a, ok := Lookup(c.name)
+		if !ok {
+			t.Fatalf("注册表里找不到 %s", c.name)
+		}
+		if a.Name != c.name {
+			t.Fatalf("Lookup(%s) 返回了 %s", c.name, a.Name)
+		}
+		entry, ok := m.Agents[c.name]
+		if !ok {
+			t.Fatalf("agents.json 里没有 %s", c.name)
+		}
+		if len(entry.Platforms) != len(c.supported) {
+			t.Errorf("%s 在 agents.json 里有 %d 个平台,应为 %d 个", c.name, len(entry.Platforms), len(c.supported))
+		}
+		for _, p := range c.supported {
+			if ok, _ := m.Supports(c.name, p); !ok {
+				t.Errorf("%s 在 %s 上应当支持", c.name, p)
+			}
+		}
+		for _, p := range c.unsupported {
+			if ok, _ := m.Supports(c.name, p); ok {
+				t.Errorf("%s 在 %s 上应当不支持", c.name, p)
+			}
+		}
+	}
+}
+
+// TestDownloadDesktopAssetsCoverManifest checks that every platform outside
+// Linux that the manifest declares has a package in the address table.
+func TestDownloadDesktopAssetsCoverManifest(t *testing.T) {
+	m := readManifestFile(t)
+	for name := range m.Agents {
+		entry := m.Agents[name]
+		for _, p := range entry.Platforms {
+			if strings.HasPrefix(p, "linux/") {
+				continue
+			}
+			parts := strings.SplitN(p, "/", 2)
+			if len(parts) != 2 {
+				t.Fatalf("平台写法不对: %s", p)
+			}
+			switch name {
+			case "chatgpt":
+				if _, _, ok := chatgptDesktopAsset(parts[0], parts[1]); !ok {
+					t.Errorf("chatgpt 没有 %s 的安装包", p)
+				}
+			case "claude-desktop":
+				if _, _, ok := claudeDesktopAsset(parts[0], parts[1]); !ok {
+					t.Errorf("claude-desktop 没有 %s 的安装包", p)
+				}
+			case "comfyui-desktop":
+				if _, _, ok := comfyDesktopAsset(parts[0], parts[1]); !ok {
+					t.Errorf("comfyui-desktop 没有 %s 的安装包", p)
+				}
+			case "kimi-desktop":
+				if _, _, ok := kimiDesktopAsset(parts[0], parts[1]); !ok {
+					t.Errorf("kimi-desktop 没有 %s 的安装包", p)
+				}
+			case "mcode-desktop":
+				if _, _, ok := mcodeDesktopAsset(mcodeDesktopBase, "1.0.0", parts[0], parts[1]); !ok {
+					t.Errorf("mcode-desktop 没有 %s 的安装包", p)
+				}
+			}
+		}
 	}
 }
 

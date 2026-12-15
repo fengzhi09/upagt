@@ -2,7 +2,7 @@
 
 ## 目标
 
-一个 Go 写的命令行工具 `upagt`,用来查看并升级本机的 AI Agent CLI。
+一个 Go 写的命令行工具 `upagt`,用来查看并升级本机的 AI Agent CLI 与官方桌面版。
 
 - `upagt` 不带参数进入交互界面,用空格勾选要升级的 agent,界面上能看到当前版本和最新版本。
 - `upagt all`、`upagt codex`、`upagt kimi codex`、`upagt orca --gh-proxy`、`upagt --help`。
@@ -18,6 +18,7 @@
   - `charm.land/bubbletea/v2 v2.2.0`
   - `charm.land/bubbles/v2 v2.2.2`
 - 不读写 `/home/acer09/.minimax`。
+- 本机不 sudo、不写 `/etc/apt` 与 `/usr/share/keyrings`;apt 源的写入、key 指纹校验与 pool deb 安装只由单元测试和 `--dry-run` 覆盖。
 - 本机验证只用 `--dry-run`、`status`、`--help`、单元测试和交叉编译,不执行真实升级。要验证真实模式的交互接管与升级后校验时,只在 `/tmp` 副本里把注册表 `All` 收窄成假 agent 再跑,绝不碰本机真实 agent。
 
 ## 目录结构
@@ -27,6 +28,8 @@ upagt/
   main.go                 入口、参数解析、清单加载链
   agents.json             平台支持矩阵与可选的版本、地址覆盖(go:embed 内置)
   internal/agent/         Agent 注册表与各 agent 实现
+  internal/agent/apt.go   apt 源、索引解析、Debian 版本比较、pool deb 校验安装
+  internal/agent/desktop.go 桌面版共用:最新未知、文件类型校验、运行中检查、MSIX、各平台资产表
   internal/ver/           版本号归一化与比较
   internal/manifest/      清单解析、加载、合并、平台判定
   internal/tui/           bubbletea 界面
@@ -67,11 +70,15 @@ type Agent struct {
 }
 ```
 
+`aptRepo` 描述一个 upagt 能装包的 apt 源:`URI`、`Suite`、`Component`、`Package`,以及需要 upagt 自己写源时才填的 `KeyURL`、`KeyPath`、`ListPath`、`Fingerprint`。`KeyURL` 为空表示 deb 自己会写源,upagt 不写任何系统文件。`aptEtcDir` 与 `aptKeyringDir` 是包级变量,测试把它们指向临时目录。
+
 `ActionFor` 按探测状态映射升级动作:`StateNotInstalled` → `ActionInstall`(`新装`),`StateUnsupported` → `ActionUnsupported`(`不支持`),`StateUpToDate` 与 `StateUpgradable` → `ActionUpdate`(`更新`),`StateUnknown` → `ActionUnknown`(`未知`,探测失败时不断言是新装还是更新)。
 
 注册表是 `var All = []Agent{...}`,按名字字母序固定。名字即命令行参数。
 
 `UpgradeChecked` 只检查平台支持然后执行升级动作。`UpgradeVerified` 在它之后多一步:除非 `DryRun`,否则重新 `Evaluate` 一次,探测报错返回 `升级后版本探测失败`,状态不是 `StateUpToDate` 返回错误并说明"升级命令已返回成功,但版本没有变化"。这样升级命令退出码 0 却什么都没做的情况(例如没有终端时的 `mcode update`)会被报成失败,而不是报成完成。
+
+`ErrLatestUnknown` 表示渠道没有可查询的最新版本接口:chatgpt 与 claude-desktop 在 macOS 与 Windows 上,以及清单没给 `version`、平台又没有清单文件的桌面版条目。`UpgradeVerified` 遇到它时打印一行提示并返回 nil,不做版本校验;`status` 与界面把它显示成 `最新未知`,而不是查询失败。
 
 `SudoNeedsPassword()` 在非 Windows 上跑 `sudo -n true`,失败才返回 true,用来决定界面要不要把终端交出去。
 
@@ -99,7 +106,7 @@ upagt --help              帮助
 - `status` 与 `all` 是标志位,与顺序无关,`upagt all status` 列出全部状态;`all` 与具体 agent 同时给出时报错并返回 2,避免静默全量升级。
 - 单个 agent 失败不中断其它 agent,结束时汇总。
 - 显式点名的 agent 即使"已是最新"也会执行一次升级动作,相当于重装修复;`all` 同理。
-- 非交互升级时,每个 agent 在版本行之后打印一行 `动作: <新装|更新|不支持|未知>`;版本查询失败时状态为 `StateUnknown`,仍打印 `动作: 未知`。不支持当前平台的 agent 仍会被拒绝升级并计入失败。
+- 非交互升级时,每个 agent 在版本行之后打印一行 `动作: <新装|更新|不支持|未知>`;版本查询失败时状态为 `StateUnknown`,仍打印 `动作: 未知`。`upagt all` 跳过清单声明不支持当前平台的条目,打印一行 `跳过 …:当前平台 … 不支持`,跳过不计入失败;显式点名不支持的条目仍被拒绝升级并计入失败,返回 1。
 - 升级走 `UpgradeVerified`:升级后重新探测版本,探测失败或状态不是"已是最新"都算失败;`--dry-run` 不校验。
 - 全部跑完后打印一行汇总 `完成:成功 x 个,失败 y 个`(演练模式是 `演练结束:…`);有失败时先打印 `N 个 agent 失败。` 再打印汇总行并返回 1。
 
@@ -113,18 +120,25 @@ upagt --help              帮助
 - 不支持时 `Evaluate` 直接短路返回 `StateUnsupported`,不联网;`UpgradeChecked` 拒绝升级并返回错误。
 - 各 agent 按平台选资产:Orca 从 release 的 assets 里按扩展名与架构匹配;ZCode 按 `<dir>-<arch>/ZCode-<v>-<suffix>.<ext>` 拼地址;npm 类 agent 走 npm,Windows 上用 `cmd /c npm` 且不加 sudo。
 - 读本机版本按平台分派:Linux 用 `dpkg-query`,macOS 用 `defaults read` 读 Info.plist,Windows 用 `reg query` 读 DisplayVersion。
-- 安装按扩展名分派:`.deb` 走 `apt-get install`,`.exe` 走 NSIS 静默安装,`.dmg` 走 `hdiutil` 挂载后拷贝 `.app`。
+- 安装按扩展名分派:`.deb` 走 `apt-get install`,`.exe` 走 NSIS 静默安装,`.dmg` 走 `hdiutil` 挂载后拷贝 `.app`,`msix` 走 `Add-AppxPackage`。桌面版的下载地址常不带扩展名,所以按渠道声明的包类型分派,下载后再按服务端给的文件名或最终 URL 核对类型。
+- 桌面版按平台选资产:`chatgptDesktopAsset`、`claudeDesktopAsset`、`comfyDesktopAsset`、`kimiDesktopAsset`、`mcodeDesktopAsset` 五张表各返回下载地址与包类型。
+- Linux 上的 chatgpt、claude-desktop、comfyui-desktop 走 apt:读索引取版本、pool 文件名与 SHA256,自己下载并用 `crypto/sha256` 校验后用 `apt-get install` 装。claude-desktop 需要 upagt 先写 keyring 与源,写之前用 `gpg --show-keys` 校验指纹,不符就中止且不写任何文件;写完只刷这一个源。
 
 ## Agent 表
 
 | name | 当前版本探测 | 最新版本来源 | 升级动作 |
 |---|---|---|---|
+| chatgpt | Linux `dpkg-query -W -f='${Version}' chatgpt`;macOS `defaults read` Info.plist `ChatGPT`;Windows 先 `Get-AppxPackage -Name OpenAI.Codex`,再 `reg query` | Linux:`https://persistent.oaistatic.com/codex-app-prod/linux/deb` 的 `dists/stable/main/binary-<arch>/Packages`;macOS 与 Windows 返回 `ErrLatestUnknown` | Linux:`aptInstallPoolDeb`(deb 自带源,upagt 不写 keyring);macOS:`https://persistent.oaistatic.com/codex-app-prod/ChatGPT.dmg`;Windows:`ChatGPT-x64.msix` / `ChatGPT-arm64.msix` 走 `Add-AppxPackage` |
 | claude | `claude --version` → `2.1.301 (Claude Code)`,取第一个 token | `https://registry.npmjs.org/@anthropic-ai/claude-code/latest` 的 `version` | `sudo npm install -g @anthropic-ai/claude-code@latest --allow-scripts=@anthropic-ai/claude-code` |
+| claude-desktop | Linux `dpkg-query` 包 `claude-desktop`;macOS Info.plist `Claude`;Windows `reg query` | Linux:`https://downloads.claude.ai/claude-desktop/apt/stable` 的 Packages;macOS 与 Windows 返回 `ErrLatestUnknown` | Linux:校验 key 指纹 `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE` 后写 keyring 与源,再 `aptInstallPoolDeb`;macOS 与 Windows:`claude.ai` 的 redirect 地址,失败时错误里带上 `https://claude.ai/download` |
 | codex | `codex --version` → `codex-cli 0.177.0`,取最后一个 token | npm `@openai/codex` | `sudo npm install -g @openai/codex@latest` |
 | comfyui | `git -C ~/ComfyUI rev-parse --short HEAD` | `git -C ~/ComfyUI ls-remote origin HEAD`,取短 sha(不调用 GitHub API) | `git -C ~/ComfyUI pull`;不是 git 仓库时 clone |
+| comfyui-desktop | Linux `dpkg-query` 包 `comfyui-desktop-2`;macOS Info.plist `Comfy Desktop`;Windows `reg query` | Linux:`https://dl.comfy.org/apt` 的 Packages;macOS 与 Windows:`https://api.github.com/repos/Comfy-Org/Comfy-Desktop/releases/latest` 的 `tag_name` | Linux:`aptInstallPoolDeb`(deb 自带源);macOS 与 Windows:`https://dl.todesktop.com/241130tqe9q3y`,按 User-Agent 返回 dmg 或 exe,只下载一次并装这个文件 |
 | dsh | `dsh --version` → `0.2.2-rc.5` | npm `@deepseek-ai/dsh` | `sudo npm install -g @deepseek-ai/dsh@latest` |
 | kimi | `kimi --version` → `2.9.0` | npm `@moonshot-ai/kimi-code` | `sudo npm install -g @moonshot-ai/kimi-code@latest` |
+| kimi-desktop | Linux `dpkg-query` 包 `kimi-code-app`;macOS Info.plist `Kimi Code`;Windows `reg query` | `https://code.kimi.com/kimi-code/desktop/latest-linux.yml`、`latest-mac.yml`、`latest.yml` 的顶层 `version` | 下载 `https://code.kimi.com/kimi-code/desktop/download/` 下的 `KimiCode-linux-amd64.deb`、`KimiCode-mac-x64.dmg`、`KimiCode-mac-arm64.dmg`、`KimiCode-win-x64.exe` 并安装 |
 | mcode | `mcode --version` → `0.8.2` | npm `@minimax-ai/code` | `mcode update`;未安装时 Windows 走 `powershell -NoProfile -Command "irm https://filecdn.minimax.chat/public/install.ps1 | iex"`,Linux 与 macOS 走 `curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash`。已安装执行前打印提示:更新会替换正在运行的 mcode 运行时 |
+| mcode-desktop | Linux `dpkg-query` 包 `minimax-code-desktop`;macOS Info.plist `MiniMax Code`;Windows `reg query` | `https://filecdn.minimax.chat/public/minimax-agent-prod/release/latest-mac.yml`、`latest.yml` 的顶层 `version` | 按版本拼 `MiniMax%20Code-<v>.dmg`、`MiniMax%20Code-<v>-arm64.dmg`、`MiniMax%20Code%20Setup%20<v>-x64.exe`、`MiniMax%20Code%20Setup%20<v>-arm64.exe` 并安装 |
 | orca | Linux `dpkg-query -W -f='${Version}' orca-ide` | `https://api.github.com/repos/stablyai/orca/releases/latest` 的 `tag_name` 与 assets 的 `browser_download_url`;API 不可用或被限流时用 `git ls-remote --tags --refs` 取最新 tag,再按资产命名规则拼下载地址 | 下载对应平台安装包(下载链接加 `--gh-proxy` 前缀)并安装;`pgrep` 命中时提示装完要重启应用 |
 | pi | `pi --version` → `1.10.0`;不在 `PATH` 时跑托管标记里的入口 | npm `@earendil-works/pi-coding-agent` | 按安装形态分派,见下方说明 |
 | zcode | Linux `dpkg-query -W -f='${Version}' zcode` → `4.2.0-11320` | GET `https://zcode.z.ai/en`(带浏览器 UA),按平台正则取语义版本最大者 | 下载 `https://cdn-zcode.z.ai/zcode/electron/releases/<v>/<dir>-<arch>/ZCode-<v>-<suffix>.<ext>` 并安装 |
@@ -144,6 +158,11 @@ upagt --help              帮助
 - pi 认不出布局时先打印提示再试 `pi update`;未安装时走 `https://pi.dev/install.sh`,Windows 用 `install.ps1`。`--dry-run` 不做可写性探测。
 - pi 的已知限制:Windows 上的本地前缀形态识别不了(npm 生成的是 `.cmd` 文本垫片,解析不到 `node_modules`),会落到提示加 `pi update` 并失败;托管标记里的 `entrypoint.path` 指向的文件不存在、而 `PATH` 里又没有 `pi` 时,会被当成未安装。
 - pi 的实测依据:npm 安装上 `pi update` 报 `pi cannot self-update this installation`;本地前缀形态用 `-g --prefix` 会装出第二个 pi 且旧入口不升级;入口在 `<前缀>/tools/pi` 这类不叫 `bin` 的目录时,按入口位置取前缀会算成 `<前缀>/lib`,原入口永远不升级。
+- 桌面版的 `Current` 统一走 `installedVersion(linuxPkg, appName)`,只有 chatgpt 在 Windows 上先查 MSIX 包列表,因为 MSIX 安装不留卸载注册表项。
+- 桌面版的 `Upgrade` 先 `refuseIfRunning`,再认清单的 `url`,再按平台走 apt 或下载安装。`refuseIfRunning` 在 `--dry-run` 下不拒绝。
+- 五个桌面版的 `Interactive` 都是"非演练且 sudo 需要密码",因为装 deb 要 root。
+- apt 索引里解析不了的版本只有在能用 `debianCompare` 证明比选中的版本旧时才静默跳过;证明不了或它更新就报错,避免把偏旧的版本当成最新。
+- apt 索引里的 `Filename` 不一定带 `pool/` 前缀(comfyui-desktop 就不带),所以下载地址是 `URI + "/" + Filename`,并拒绝含 `..` 或以 `/` 开头的路径。
 - npm registry JSON 的形状是 `{"version":"0.177.3", ...}`。
 - GitHub releases JSON 的形状是 `{"tag_name":"v1.4.306","assets":[{"browser_download_url":"..."}]}`。
 
@@ -180,6 +199,13 @@ upagt --help              帮助
 
 comfyui 用短 sha,不相等即判为"可升级"(无法判断先后)。
 
+Debian 版本比较(`debianState`,三个 apt 条目在 Linux 上用):
+
+- 先看形状:epoch 必须是纯数字,上游版本必须以数字开头,只允许数字、字母与 `.` `+` `~` `-`。形状不对就退回 epoch 加语义版本。
+- 形状对时用 `dpkg --compare-versions` 判 `lt` 与 `gt`;dpkg 不可用或报错时退回 epoch 加语义版本。
+- 所以 `0.14.6-2` 比 `0.14.6-1` 新,`1:1.0` 比 `2.0` 新。
+- `semverState` 自己也先比 epoch 再比语义版本,给不设 `Compare` 的条目用。
+
 ## 远程清单
 
 ```json
@@ -214,12 +240,16 @@ comfyui 用短 sha,不相等即判为"可升级"(无法判断先后)。
   - `enter` 开始升级已勾选的 agent,按顺序逐个执行,界面显示每个的进度和结果;结果行带 `[新装]`、`[更新]`、`[不支持]` 或 `[未知]` 动作标签,动作取自该行当前状态(找不到行时为 `未知`)。
   - `q` 或 `ctrl+c` 退出。
 - 没有勾选任何行时按 `enter` 不做任何事。
+- 不支持的行不能勾选;开始升级时再遇到不支持的已勾选行,清掉勾选并跳过。
+- `a` 键的候选是"可升级",加上"已安装且最新未知"的行。
+- 列表放不下时窗口化:`listWindow` 先按 `m.height - viewFixedLines - upgradeLines() - resultReserveLines()` 算可用行数,放不下就只渲染光标附近的一段,上下各加一行"↑ 上面还有 N 个"或"↓ 下面还有 N 个";高度未知时渲染完整列表。
 - 升级全部结束后保留结果汇总,按 `q` 退出。
 
 渲染:
 
 - 全屏(`View.AltScreen = true`),处理 `tea.WindowSizeMsg`,默认 80x24。
 - 每一行都过 `sanitizeLine`(剥 ANSI 与控制字符)再过 `truncate`,按显示宽度截断成一行,不折行。
+- 版本列宽随终端宽度收窄:`versionCols()` 按 `(width - 6 - 16 - 8 - 3) / 2` 算,上限 22、下限 8;表头与数据行用同一个值。宽度 49 列及以上时状态列完整可见,48 到 42 列被末尾的截断切掉一部分,41 列及以下整列消失。
 - 显示宽度自己实现:ASCII 1 列;CJK、全角与 emoji 2 列;组合字符、零宽连接符、变体选择符 0 列。界面自己用的 ✓ ✗ · … 保持 1 列。不引入第三方宽度库。
 
 进度与结果:
@@ -268,6 +298,11 @@ curl -fsSL https://gitee.com/fengzhi09/upagt/raw/main/install.sh | sh
 - 界面渲染测试:全屏与窗口尺寸、逐行按宽度截断、中文与 emoji 的显示宽度、组合字符零宽、列对齐。
 - 结果行按高度裁剪的测试:高度不足时失败行仍在屏上并有 `… 另有 N 条结果未显示`;高度足够时全部显示且没有提示行。
 - 流式路径必须把 `opts.In` 置 nil 的测试。
+- apt 索引解析的表驱动测试:取最新、epoch 优先、跳过解析不了的版本、拒绝含 `..` 或以 `/` 开头的 pool 路径、返回 SHA256。
+- Debian 版本比较的测试:dpkg 可用与不可用两条路,以及 `0.14.6-2` 与 `0.14.6-1`。
+- pool deb 的测试:SHA256 不符中止、索引无 SHA256 时警告、已装版本不旧时跳过。
+- key 指纹的测试:相符才写,不符中止且不写文件;源已存在时不重复写。
+- 桌面版的测试:五个条目在各平台的资产表与清单平台一致、下载文件类型校验、运行中拒绝安装且 `--dry-run` 不拒绝、`all` 跳过不支持的条目且不计入失败。
 
 交付前自己跑一遍并贴出结果:
 

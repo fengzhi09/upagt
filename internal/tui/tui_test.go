@@ -12,6 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/fengzhi09/upagt/internal/agent"
+	"github.com/fengzhi09/upagt/internal/manifest"
 )
 
 func testModel() Model {
@@ -526,6 +527,13 @@ func TestViewTruncatesEveryLineAndAlignsColumns(t *testing.T) {
 			t.Fatalf("列 %s/%s 未对齐: 表头列=%d, 数据行=%d\nheader=%q\nrow0  =%q", p[0], p[1], h, r, header, row0)
 		}
 	}
+	// Version column width 22: the current version column starts at 23, the latest at 46.
+	if got := colOffset(header, "当前版本"); got != 23 {
+		t.Fatalf("当前版本列起点 = %d,应为 23\nheader=%q", got, header)
+	}
+	if got := colOffset(header, "最新版本") - colOffset(header, "当前版本"); got != versionColWidth+1 {
+		t.Fatalf("版本列宽 = %d,应为 %d\nheader=%q", got, versionColWidth, header)
+	}
 }
 
 func TestInteractiveRouting(t *testing.T) {
@@ -708,31 +716,180 @@ func TestInteractiveRouting(t *testing.T) {
 	})
 }
 
-func TestUnsupportedRowSelectableAndFails(t *testing.T) {
+// An agent the current platform does not support has no install channel, so it
+// must not enter the upgrade queue.
+func TestUnsupportedRowCannotBeTicked(t *testing.T) {
 	m := New(nil, agent.Opts{Out: io.Discard})
-	m.rows = []row{{name: "orca", state: agent.StateUnsupported}}
+	m.rows = []row{
+		{name: "orca", state: agent.StateUnsupported},
+		{name: "alpha", state: agent.StateUpgradable},
+	}
 	m.pending = 0
 	m.sudoNeedsPassword = func() bool { return false }
-	m.lookup = fakeLookup(agent.Agent{Name: "orca"})
-	m.runUpgrade = func(context.Context, agent.Agent, agent.Opts) error {
-		return errors.New("orca 不支持当前平台")
-	}
+	m.lookup = fakeLookup(agent.Agent{Name: "alpha"})
+	m.runUpgrade = func(context.Context, agent.Agent, agent.Opts) error { return nil }
 
 	next, _ := m.Update(space())
 	m = next.(Model)
-	if !m.rows[0].selected {
-		t.Fatal("不支持的平台行仍应可被空格勾选")
+	if m.rows[0].selected {
+		t.Fatal("空格不应勾选当前平台不支持的行")
 	}
+	next, _ = m.Update(letter('a'))
+	m = next.(Model)
+	if m.rows[0].selected {
+		t.Fatal("a 不应勾选当前平台不支持的行")
+	}
+	if !m.rows[1].selected {
+		t.Fatal("a 应勾选可升级的行")
+	}
+}
+
+// When the queue holds an unsupported entry, starting the upgrade skips it and says why.
+func TestStartSkipsUnsupportedEntries(t *testing.T) {
+	m := New(nil, agent.Opts{Out: io.Discard})
+	m.rows = []row{
+		{name: "orca", state: agent.StateUnsupported, selected: true},
+		{name: "alpha", state: agent.StateUpgradable, selected: true},
+	}
+	m.pending = 0
+	m.sudoNeedsPassword = func() bool { return false }
+	m.lookup = fakeLookup(agent.Agent{Name: "alpha"})
+	m.runUpgrade = func(context.Context, agent.Agent, agent.Opts) error { return nil }
+
 	next, cmd := m.Update(enter())
 	m = next.(Model)
-	msg := cmd()
-	next, _ = m.Update(msg)
-	m = next.(Model)
-	if m.fail != 1 || m.ok != 0 {
-		t.Fatalf("不支持平台升级失败应计入 fail=1,实际 ok=%d fail=%d", m.ok, m.fail)
+	if !m.running {
+		t.Fatal("有可升级的行时 enter 应开始升级")
 	}
-	if len(m.log) != 1 || m.log[0] != "✗ orca [不支持] 失败: orca 不支持当前平台" {
-		t.Fatalf("结果行 = %v", m.log)
+	if cmd == nil {
+		t.Fatal("有可升级的行时应返回升级命令")
+	}
+	if m.curName != "alpha" {
+		t.Fatalf("第一个升级的应是 alpha,实际 %q", m.curName)
+	}
+	if len(m.queue) != 0 {
+		t.Fatalf("队列里不应有当前平台不支持的条目,实际 %v", m.queue)
+	}
+	if m.rows[0].selected {
+		t.Fatal("跳过的行不应还显示成已勾选")
+	}
+	joined := strings.Join(m.log, "\n")
+	if !strings.Contains(joined, "orca") || !strings.Contains(joined, "跳过") {
+		t.Fatalf("应提示跳过了不支持的条目,实际 %v", m.log)
+	}
+}
+
+// With only unsupported rows, a skipped row must not still look ticked.
+func TestStartClearsUnsupportedSelection(t *testing.T) {
+	m := New(nil, agent.Opts{Out: io.Discard})
+	m.rows = []row{
+		{name: "orca", state: agent.StateUnsupported, selected: true},
+	}
+	m.pending = 0
+	m.sudoNeedsPassword = func() bool { return false }
+
+	next, cmd := m.Update(enter())
+	got := next.(Model)
+	if cmd != nil {
+		t.Fatal("只有不支持的行时不应返回升级命令")
+	}
+	if got.rows[0].selected {
+		t.Fatal("跳过的行不应还显示成已勾选")
+	}
+	if len(got.log) == 0 || !strings.Contains(strings.Join(got.log, "\n"), "orca") {
+		t.Fatalf("应说明跳过了不支持的条目,实际 %v", got.log)
+	}
+}
+
+// A row the manifest rules out cannot be ticked before the probe returns
+// either, and it must not enter the upgrade queue.
+func TestManifestUnsupportedRowCannotBeTickedBeforeProbe(t *testing.T) {
+	mf, err := manifest.Parse([]byte(`{"agents":{"kimi-desktop":{"platforms":["linux/s390x"]}}}`))
+	if err != nil {
+		t.Fatalf("解析清单失败: %v", err)
+	}
+	kimi := agent.Agent{Name: "kimi-desktop"}
+	m := New([]agent.Agent{kimi}, agent.Opts{Out: io.Discard, Manifest: mf})
+	m.sudoNeedsPassword = func() bool { return false }
+	m.lookup = fakeLookup(kimi)
+	m.runUpgrade = func(context.Context, agent.Agent, agent.Opts) error { return nil }
+	if m.pending == 0 {
+		t.Fatal("探测没返回时 pending 应当大于 0")
+	}
+	if m.rows[0].state != agent.StateUnknown {
+		t.Fatalf("探测没返回时行状态应当是未知,实际 %v", m.rows[0].state)
+	}
+
+	next, _ := m.Update(space())
+	got := next.(Model)
+	if got.rows[0].selected {
+		t.Fatal("清单不支持的行在探测返回前也不该被空格勾上")
+	}
+
+	got.rows[0].selected = true
+	next, cmd := got.start()
+	started := next.(Model)
+	if cmd != nil {
+		t.Fatal("只有清单不支持的行时不应返回升级命令")
+	}
+	if started.running || len(started.queue) != 0 {
+		t.Fatalf("清单不支持的行不应进升级队列,实际 %v", started.queue)
+	}
+	if started.rows[0].selected {
+		t.Fatal("跳过的行不应还显示成已勾选")
+	}
+	if !strings.Contains(strings.Join(started.log, "\n"), "kimi-desktop") {
+		t.Fatalf("应说明跳过了不支持的条目,实际 %v", started.log)
+	}
+}
+
+// When the latest version cannot be read, the status column says the latest
+// is unknown instead of only showing a failed query.
+func TestLatestUnknownRowShowsStatusAndCanBeTicked(t *testing.T) {
+	m := New(nil, agent.Opts{Out: io.Discard})
+	m.rows = []row{
+		{name: "chatgpt", state: agent.StateUnknown},
+		{name: "claude-desktop", state: agent.StateUnknown},
+		{name: "kimi", cur: "1.0.0", state: agent.StateUpToDate},
+	}
+	m.pending = 0
+	m.width = 100
+	m.height = 24
+
+	for _, name := range []string{"chatgpt", "claude-desktop"} {
+		next, _ := m.Update(probeMsg{name: name, cur: "1.2.3", state: agent.StateUnknown, err: agent.ErrLatestUnknown})
+		m = next.(Model)
+	}
+	seen := 0
+	for _, l := range viewLines(m) {
+		if !strings.HasPrefix(l, "  [") && !strings.HasPrefix(l, "> [") {
+			continue
+		}
+		if !strings.Contains(l, "chatgpt") && !strings.Contains(l, "claude-desktop") {
+			continue
+		}
+		seen++
+		if !strings.Contains(l, "最新未知") {
+			t.Fatalf("最新版本未知的行应显示最新未知,实际 %q", l)
+		}
+		if strings.Contains(l, "查询失败") {
+			t.Fatalf("最新版本未知的行不应显示查询失败,实际 %q", l)
+		}
+		if !strings.Contains(l, "1.2.3") {
+			t.Fatalf("最新版本未知的行仍应显示已安装版本,实际 %q", l)
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("应渲染 2 行最新未知的行,实际 %d 行", seen)
+	}
+
+	next, _ := m.Update(letter('a'))
+	got := next.(Model)
+	if !got.rows[0].selected || !got.rows[1].selected {
+		t.Fatalf("a 应勾选已安装且最新未知的行,实际 %v %v", got.rows[0].selected, got.rows[1].selected)
+	}
+	if got.rows[2].selected {
+		t.Fatal("a 不应勾选已是最新或未安装的行")
 	}
 }
 
@@ -961,7 +1118,7 @@ func TestResultLogHeightTruncation(t *testing.T) {
 			"✓ agent3 [更新] 完成",
 			"✓ agent4 [更新] 完成",
 		}
-		m := makeDoneModel(14, 80, 24, fourLogs, 3, 1)
+		m := makeDoneModel(1, 80, 11, fourLogs, 3, 1)
 		lines := viewLines(m)
 		resLines, avail := resultSection(t, m, lines)
 		content := strings.Join(lines, "\n")
@@ -989,7 +1146,7 @@ func TestResultLogHeightTruncation(t *testing.T) {
 			"✓ agent2 [更新] 完成",
 			"✓ agent3 [更新] 完成",
 		}
-		mOK := makeDoneModel(14, 80, 24, allOK, 3, 0)
+		mOK := makeDoneModel(1, 80, 11, allOK, 3, 0)
 		okLines := viewLines(mOK)
 		okRes, okAvail := resultSection(t, mOK, okLines)
 		okContent := strings.Join(okLines, "\n")
@@ -1017,20 +1174,23 @@ func TestResultLogHeightTruncation(t *testing.T) {
 		lines := viewLines(m)
 		resLines, avail := resultSection(t, m, lines)
 		content := strings.Join(lines, "\n")
-		if avail != 1 {
-			t.Fatalf("期望 avail=1,实际 %d:\n%s", avail, content)
+		if avail != 3 {
+			t.Fatalf("期望 avail=3,实际 %d:\n%s", avail, content)
 		}
 		if len(lines) > 19 {
 			t.Fatalf("19 行终端总行数 %d 超过 19:\n%s", len(lines), content)
 		}
-		if len(resLines) != 1 || resLines[0] != "✗ fail [更新] 失败: 故意失败" {
-			t.Fatalf("期望结果区直接显示失败行,实际 %v:\n%s", resLines, content)
+		if len(resLines) != 3 {
+			t.Fatalf("期望结果区为标签+失败行+提示行,实际 %v:\n%s", resLines, content)
 		}
-		if strings.Contains(content, "结果:") {
-			t.Fatalf("19 行终端 avail=1 时不应显示结果标签行:\n%s", content)
+		if resLines[0] != "结果:" {
+			t.Fatalf("结果区首行应是标签,实际 %q:\n%s", resLines[0], content)
 		}
-		if strings.Contains(content, "条结果未显示") {
-			t.Fatalf("19 行终端 avail=1 时不应显示提示行:\n%s", content)
+		if resLines[1] != "✗ fail [更新] 失败: 故意失败" {
+			t.Fatalf("结果区应保留失败行,实际 %v:\n%s", resLines, content)
+		}
+		if !strings.HasPrefix(resLines[2], "… 另有 8 条结果未显示") {
+			t.Fatalf("结果区末尾应是未显示条数提示,实际 %q:\n%s", resLines[2], content)
 		}
 	})
 
@@ -1040,8 +1200,8 @@ func TestResultLogHeightTruncation(t *testing.T) {
 			height    int
 			wantAvail int
 		}{
-			{name: "avail=0 at 18 lines", height: 18, wantAvail: 0},
-			{name: "avail<0 at 16 lines", height: 16, wantAvail: -2},
+			{name: "avail=0 at 11 lines", height: 11, wantAvail: 0},
+			{name: "avail<0 at 9 lines", height: 9, wantAvail: -2},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				m := makeDoneModel(9, 80, tc.height, logs8, 7, 1)
@@ -1259,5 +1419,84 @@ func TestEmojiAndCombiningDisplayWidth(t *testing.T) {
 				t.Fatalf("width=%d: 第 %d 行宽度 %d 超限: %q", w, idx, dw, line)
 			}
 		}
+	}
+}
+
+// A terminal that is too narrow narrows the two version columns first; the
+// status column must not be squeezed out entirely.
+func TestNarrowTerminalKeepsStatusColumn(t *testing.T) {
+	const (
+		curVersion    = "26.1120.50957"
+		latestVersion = "1.2.5-2612089j3jd34zh"
+	)
+	cases := []struct {
+		name             string
+		width            int
+		wantVersionWidth int
+		wantFullLatest   bool
+	}{
+		{name: "60 列时收窄版本列并保留状态", width: 60, wantVersionWidth: 13, wantFullLatest: false},
+		{name: "80 列时版本列保持 22", width: 80, wantVersionWidth: 22, wantFullLatest: true},
+		{name: "100 列时显示完整版本号", width: 100, wantVersionWidth: 22, wantFullLatest: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := New(nil, agent.Opts{Out: io.Discard})
+			m.rows = []row{{
+				name:   "chatgpt",
+				cur:    curVersion,
+				latest: latestVersion,
+				state:  agent.StateUpgradable,
+			}}
+			m.pending = 0
+			m.width = c.width
+			m.height = 24
+
+			lines := viewLines(m)
+			content := strings.Join(lines, "\n")
+			header, ok := findLine(lines, "      NAME")
+			if !ok {
+				t.Fatalf("应渲染出表头行:\n%s", content)
+			}
+			row := ""
+			for _, l := range lines {
+				if strings.Contains(l, "chatgpt") {
+					row = l
+					break
+				}
+			}
+			if row == "" {
+				t.Fatalf("应渲染出数据行:\n%s", content)
+			}
+
+			if !strings.Contains(row, "可升级") {
+				t.Fatalf("状态列必须可见,实际行 %q", row)
+			}
+			if dw := displayWidth(row); dw > c.width {
+				t.Fatalf("行宽 %d 超过终端宽度 %d: %q", dw, c.width, row)
+			}
+			if !strings.Contains(row, curVersion) {
+				t.Fatalf("应显示当前版本 %q,实际行 %q", curVersion, row)
+			}
+			if c.wantFullLatest && !strings.Contains(row, latestVersion) {
+				t.Fatalf("宽度足够时应显示完整最新版本 %q,实际行 %q", latestVersion, row)
+			}
+
+			offset := func(line, token string) int {
+				t.Helper()
+				idx := strings.Index(line, token)
+				if idx < 0 {
+					t.Fatalf("行 %q 中找不到 %q", line, token)
+				}
+				return displayWidth(line[:idx])
+			}
+			if h, r := offset(header, "状态"), offset(row, "可升级"); h != r {
+				t.Fatalf("状态列未对齐: 表头 %d, 数据行 %d\nheader=%q\nrow   =%q", h, r, header, row)
+			}
+			got := offset(header, "最新版本") - offset(header, "当前版本")
+			if got != c.wantVersionWidth+1 {
+				t.Fatalf("版本列宽 = %d,应为 %d\nheader=%q", got, c.wantVersionWidth, header)
+			}
+		})
 	}
 }

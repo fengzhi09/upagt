@@ -3,6 +3,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -22,6 +23,24 @@ const (
 	defaultHeight = 24
 	maxCurOut     = 5
 	maxLogLines   = 8
+
+	// Fixed viewport lines: title, blank, header, blank, bottom blank, key help.
+	viewFixedLines = 6
+	// Lines the progress area needs at least: main progress, sub progress,
+	// result label, one result.
+	viewMinUpgradeLines = 4
+	// Lines the result area needs at least: label and one result.
+	viewMinResultLines = 2
+	// Version column width; desktop builds carry longer version strings.
+	versionColWidth = 22
+	// Fixed table widths: row prefix 6, name 16, status 8, three gap columns.
+	rowPrefixWidth = 6
+	nameColWidth   = 16
+	statusColWidth = 8
+	colGapWidth    = 3
+	// Lower bound for the version column; a very narrow terminal stops
+	// shrinking it.
+	minVersionColWidth = 8
 )
 
 type keyMap struct {
@@ -51,6 +70,9 @@ type row struct {
 	latest   string
 	state    agent.State
 	selected bool
+	// latestUnknown marks an agent whose newest version has no query
+	// interface. The installed version is known, only the newest is not.
+	latestUnknown bool
 }
 
 type probeMsg struct {
@@ -237,6 +259,22 @@ func (m Model) lookupFn() func(string) (agent.Agent, bool) {
 	return agent.Lookup
 }
 
+// rowSupported reports whether the manifest lets the agent run on the
+// current platform. An agent the manifest does not know counts as
+// supported, so an empty manifest never disables a row.
+func (m Model) rowSupported(name string) bool {
+	for _, a := range m.agents {
+		if a.Name == name {
+			return a.Supported(m.opts)
+		}
+	}
+	a, ok := m.lookupFn()(name)
+	if !ok {
+		return true
+	}
+	return a.Supported(m.opts)
+}
+
 func (m Model) runUpgradeFn() func(context.Context, agent.Agent, agent.Opts) error {
 	if m.runUpgrade != nil {
 		return m.runUpgrade
@@ -378,7 +416,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cursor++
 			}
 		case key.Matches(msg, keys.Toggle):
-			if len(m.rows) > 0 {
+			// A row the manifest rules out cannot be ticked, not even before
+			// the probe returns.
+			if len(m.rows) > 0 && m.rows[m.cursor].state != agent.StateUnsupported &&
+				m.rowSupported(m.rows[m.cursor].name) {
 				m.rows[m.cursor].selected = !m.rows[m.cursor].selected
 			}
 		case key.Matches(msg, keys.All):
@@ -395,6 +436,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.rows[i].cur = msg.cur
 				m.rows[i].latest = msg.latest
 				m.rows[i].state = msg.state
+				m.rows[i].latestUnknown = errors.Is(msg.err, agent.ErrLatestUnknown)
 			}
 		}
 		if m.pending > 0 {
@@ -471,28 +513,55 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// upgradeCandidate reports whether the "a" key should tick this row: an
+// agent with a known newer version, or an installed agent whose newest
+// version has no query interface.
+func (r row) upgradeCandidate() bool {
+	if r.state == agent.StateUpgradable {
+		return true
+	}
+	return r.state == agent.StateUnknown && r.latestUnknown && r.cur != ""
+}
+
 func (m *Model) toggleAll() {
-	allSelected := true
+	candidates, ticked := 0, 0
 	for _, r := range m.rows {
-		if r.state == agent.StateUpgradable && !r.selected {
-			allSelected = false
+		if !r.upgradeCandidate() {
+			continue
+		}
+		candidates++
+		if r.selected {
+			ticked++
 		}
 	}
+	allSelected := candidates > 0 && ticked == candidates
 	for i := range m.rows {
-		if m.rows[i].state == agent.StateUpgradable {
-			m.rows[i].selected = !allSelected
+		if !m.rows[i].upgradeCandidate() {
+			continue
 		}
+		m.rows[i].selected = !allSelected
 	}
 }
 
 func (m Model) start() (tea.Model, tea.Cmd) {
 	var queue []string
-	for _, r := range m.rows {
-		if r.selected {
-			queue = append(queue, r.name)
+	var skipped []string
+	for i, r := range m.rows {
+		if !r.selected {
+			continue
 		}
+		if r.state == agent.StateUnsupported || !m.rowSupported(r.name) {
+			// The row stays in the table but must not look ticked.
+			m.rows[i].selected = false
+			skipped = append(skipped, r.name)
+			continue
+		}
+		queue = append(queue, r.name)
 	}
 	if len(queue) == 0 {
+		if len(skipped) > 0 {
+			m.log = skipNotes(skipped)
+		}
 		return m, nil
 	}
 	m.running = true
@@ -500,13 +569,26 @@ func (m Model) start() (tea.Model, tea.Cmd) {
 	m.done = 0
 	m.ok = 0
 	m.fail = 0
-	m.log = nil
+	m.log = skipNotes(skipped)
 	m.curOut = nil
 	m.lastErr = nil
 	m.queue = queue[1:]
 	m.curName = queue[0]
 	m.curAction = m.actionFor(queue[0])
 	return m.launchUpgrade(queue[0])
+}
+
+// skipNotes renders the agents that were ticked but have no install channel
+// on this platform.
+func skipNotes(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		out = append(out, fmt.Sprintf("· %s 跳过:当前平台不支持", n))
+	}
+	return out
 }
 
 func (m Model) actionFor(name string) agent.Action {
@@ -709,6 +791,92 @@ func skipEscape(s string, i int) int {
 	}
 }
 
+// upgradeLines is the number of lines the progress area takes: main
+// progress, sub progress, output lines and the summary line.
+func (m Model) upgradeLines() int {
+	n := 0
+	if m.total > 0 {
+		n++
+	}
+	if (m.running || m.total > 0) && m.curName != "" {
+		n++
+	}
+	if m.running {
+		n += len(m.curOut)
+	} else if m.total > 0 {
+		n++
+	}
+	return n
+}
+
+// resultReserveLines is the number of lines the result area reserves. The
+// space is reserved as soon as the upgrade starts, so the first result has
+// somewhere to go.
+func (m Model) resultReserveLines() int {
+	if m.running || m.total > 0 {
+		return viewMinResultLines
+	}
+	return 0
+}
+
+// listWindow is the visible range of the list at the current terminal
+// height, plus the number of rows hidden above and below it. A list that
+// does not fit returns a slice around the cursor, which is always inside
+// the window.
+func (m Model) listWindow() (start, end, above, below int) {
+	n := len(m.rows)
+	if n == 0 {
+		return 0, 0, 0, 0
+	}
+	if m.height <= 0 {
+		return 0, n, 0, 0
+	}
+	// The progress area and the result area take rows too, so the list only
+	// gets what is left, otherwise the key help line falls off the screen.
+	avail := m.height - viewFixedLines - m.upgradeLines() - m.resultReserveLines()
+	if n <= avail {
+		return 0, n, 0, 0
+	}
+	budget := m.height - viewFixedLines - viewMinUpgradeLines
+	if avail < budget {
+		budget = avail
+	}
+	if budget < 3 {
+		budget = 3
+	}
+	show := budget - 2
+	if show > n {
+		show = n
+	}
+	start = m.cursor - (show-1)/2
+	if start < 0 {
+		start = 0
+	}
+	if start+show > n {
+		start = n - show
+	}
+	end = start + show
+	return start, end, start, n - end
+}
+
+// versionCols is the width of each version column at the current terminal
+// width. The version columns shrink first, so the status column stays
+// visible.
+func (m Model) versionCols() int {
+	width := m.width
+	if width <= 0 {
+		width = defaultWidth
+	}
+	cols := (width - rowPrefixWidth - nameColWidth - statusColWidth - colGapWidth) / 2
+	if cols > versionColWidth {
+		cols = versionColWidth
+	}
+	if cols < minVersionColWidth {
+		cols = minVersionColWidth
+	}
+	return cols
+}
+
 // View renders the full-screen table, progress lines, results and key help.
 func (m Model) View() tea.View {
 	var lines []string
@@ -716,17 +884,23 @@ func (m Model) View() tea.View {
 		lines = append(lines, truncate(sanitizeLine(s), m.width))
 	}
 
+	versionCols := m.versionCols()
 	add("upagt — 选择要升级的 agent")
 	add("")
 	add(fmt.Sprintf("      %s %s %s %s",
-		padCell("NAME", 9),
-		padCell("当前版本", 18),
-		padCell("最新版本", 18),
+		padCell("NAME", nameColWidth),
+		padCell("当前版本", versionCols),
+		padCell("最新版本", versionCols),
 		"状态",
 	))
 
 	spin := strings.TrimSpace(m.spin.View())
-	for i, r := range m.rows {
+	start, end, above, below := m.listWindow()
+	if above > 0 {
+		add(fmt.Sprintf("↑ 上面还有 %d 个", above))
+	}
+	for i := start; i < end; i++ {
+		r := m.rows[i]
 		mark := " "
 		if r.selected {
 			mark = "x"
@@ -745,13 +919,20 @@ func (m Model) View() tea.View {
 				latest = spin
 			}
 		}
+		status := r.state.String()
+		if r.latestUnknown {
+			status = "最新未知"
+		}
 		add(fmt.Sprintf("%s[%s] %s %s %s %s",
 			cursor, mark,
-			padCell(r.name, 9),
-			padCell(cur, 18),
-			padCell(latest, 18),
-			r.state,
+			padCell(r.name, nameColWidth),
+			padCell(cur, versionCols),
+			padCell(latest, versionCols),
+			status,
 		))
+	}
+	if below > 0 {
+		add(fmt.Sprintf("↓ 下面还有 %d 个", below))
 	}
 
 	add("")

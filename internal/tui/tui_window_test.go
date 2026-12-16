@@ -14,7 +14,7 @@ import (
 // rendered, with one line above and below telling how many rows are hidden.
 func TestListWindowing(t *testing.T) {
 	newModel := func(n, height int) Model {
-		m := New(nil, agent.Opts{Out: io.Discard})
+		m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 		rows := make([]row, n)
 		for i := range rows {
 			rows[i] = row{name: fmt.Sprintf("agent%02d", i+1), state: agent.StateUpToDate}
@@ -179,7 +179,7 @@ func TestListWindowing(t *testing.T) {
 // and key help all stay inside the height.
 func TestUpgradeViewFitsTerminalHeight(t *testing.T) {
 	newModel := func(n, height int) Model {
-		m := New(nil, agent.Opts{Out: io.Discard})
+		m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 		rows := make([]row, n)
 		for i := range rows {
 			rows[i] = row{name: fmt.Sprintf("agent%02d", i+1), state: agent.StateUpToDate}
@@ -223,7 +223,7 @@ func TestUpgradeViewFitsTerminalHeight(t *testing.T) {
 // the CLIs, 18 columns truncates them and pushes the following columns out of
 // line.
 func TestVersionColumnWidth(t *testing.T) {
-	m := New(nil, agent.Opts{Out: io.Discard})
+	m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 	m.rows = []row{{
 		name:   "comfyui-desktop",
 		cur:    "1.2.5-2612089j3jd34zh",

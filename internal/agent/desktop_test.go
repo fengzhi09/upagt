@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fengzhi09/upagt/internal/manifest"
 )
@@ -185,7 +187,6 @@ func TestServedFileName(t *testing.T) {
 }
 
 func TestDesktopUpgradeUsesManifestURL(t *testing.T) {
-	noRunningApp(t)
 	m := &manifest.Manifest{Agents: map[string]manifest.Entry{
 		"kimi-desktop":  {URL: "https://example.com/KimiCode-linux-amd64.deb"},
 		"mcode-desktop": {URL: "https://example.com/MiniMax%20Code-3.1.26.dmg"},
@@ -457,7 +458,6 @@ func TestClaudeDesktopLatestPerPlatform(t *testing.T) {
 }
 
 func TestChatgptUpgradePerPlatform(t *testing.T) {
-	noRunningApp(t)
 	ctx := context.Background()
 	cases := []struct {
 		goos, goarch, url, want string
@@ -484,7 +484,6 @@ func TestChatgptUpgradePerPlatform(t *testing.T) {
 }
 
 func TestClaudeDesktopUpgradePerPlatform(t *testing.T) {
-	noRunningApp(t)
 	ctx := context.Background()
 	cases := []struct {
 		goos, goarch, url, want string
@@ -513,7 +512,6 @@ func TestClaudeDesktopUpgradePerPlatform(t *testing.T) {
 // TestComfyDesktopUpgradeDownloadsOnce checks that the macOS and Windows
 // channels fetch the big file a single time and install that very file.
 func TestComfyDesktopUpgradeDownloadsOnce(t *testing.T) {
-	noRunningApp(t)
 	cases := []struct {
 		goos, goarch, kind, served string
 	}{
@@ -553,7 +551,6 @@ func TestComfyDesktopUpgradeDownloadsOnce(t *testing.T) {
 // TestComfyDesktopUpgradeRejectsWrongFileKind checks that a file of the wrong
 // type is not installed and that the manual download page is named.
 func TestComfyDesktopUpgradeRejectsWrongFileKind(t *testing.T) {
-	noRunningApp(t)
 	oldDownload, oldInstall := downloadAsFunc, installDownloadedFunc
 	t.Cleanup(func() { downloadAsFunc, installDownloadedFunc = oldDownload, oldInstall })
 	swapPlatform(t, "darwin", "arm64")
@@ -577,77 +574,111 @@ func TestComfyDesktopUpgradeRejectsWrongFileKind(t *testing.T) {
 	}
 }
 
-// noRunningApp makes the process check report that no app is running, so the
-// upgrade tests do not depend on the apps of the machine they run on.
-func noRunningApp(t *testing.T) {
+// stubProcesses makes the process lookup report the given processes,
+// whatever the agent's patterns are.
+func stubProcesses(t *testing.T, procs []process) {
 	t.Helper()
-	old := processRunningFn
-	processRunningFn = func(string) bool { return false }
-	t.Cleanup(func() { processRunningFn = old })
+	old := runningProcessesFn
+	runningProcessesFn = func(Session) []process { return procs }
+	t.Cleanup(func() { runningProcessesFn = old })
 }
 
-// TestRefuseIfRunning checks that a running app stops the install and that
-// the error names the app and asks the user to close it.
-func TestRefuseIfRunning(t *testing.T) {
-	old := processRunningFn
-	t.Cleanup(func() { processRunningFn = old })
-	processRunningFn = func(pattern string) bool { return pattern == "/opt/Comfy Desktop" }
-
-	if err := refuseIfRunning("", Opts{}); err != nil {
-		t.Fatalf("没有 pattern 时应当直接返回,得到 %v", err)
+// stubTerminate replaces the termination action, so no test ever signals a
+// real process. It returns the slice the action was called with.
+func stubTerminate(t *testing.T) *[]process {
+	t.Helper()
+	old := terminateProcessesFn
+	called := &[]process{}
+	terminateProcessesFn = func(procs []process) error {
+		*called = append(*called, procs...)
+		return nil
 	}
-	err := refuseIfRunning("/opt/Comfy Desktop", Opts{})
+	t.Cleanup(func() { terminateProcessesFn = old })
+	return called
+}
+
+// TestTerminateProcessesFailsWhenProcessStays checks that a process which
+// ignores the request fails the install instead of being killed.
+func TestTerminateProcessesFailsWhenProcessStays(t *testing.T) {
+	oldSignal, oldAlive, oldTimeout := signalTermFn, processAliveFn, terminateTimeout
+	oldReused := processReusedFn
+	t.Cleanup(func() {
+		signalTermFn, processAliveFn, terminateTimeout = oldSignal, oldAlive, oldTimeout
+		processReusedFn = oldReused
+	})
+	processReusedFn = func(process) bool { return false }
+	signalled := 0
+	signalTermFn = func(int) error {
+		signalled++
+		return nil
+	}
+	processAliveFn = func(int) bool { return true }
+	terminateTimeout = 20 * time.Millisecond
+
+	err := terminateProcesses([]process{{PID: 4321, Args: "/usr/lib/chatgpt/ChatGPT"}})
 	if err == nil {
-		t.Fatal("应用在运行时应当报错")
+		t.Fatal("进程没有退出时应当报错")
 	}
-	if !strings.Contains(err.Error(), "正在运行") {
-		t.Fatalf("错误信息里应当说明应用正在运行,得到 %v", err)
+	if !strings.Contains(err.Error(), "终止失败") {
+		t.Fatalf("错误应当说明终止失败,得到 %v", err)
 	}
-	if !strings.Contains(err.Error(), "退出") {
-		t.Fatalf("错误信息里应当请用户先退出应用,得到 %v", err)
-	}
-	if err := refuseIfRunning("/Applications/Claude.app", Opts{}); err != nil {
-		t.Fatalf("应用没有运行时应当返回 nil,得到 %v", err)
+	if signalled == 0 {
+		t.Error("应当先发过终止信号")
 	}
 }
 
-// TestRefuseIfRunningDryRun checks that a dry run never refuses, because it
-// replaces nothing.
-func TestRefuseIfRunningDryRun(t *testing.T) {
-	old := processRunningFn
-	t.Cleanup(func() { processRunningFn = old })
-	processRunningFn = func(string) bool { return true }
-
-	if err := refuseIfRunning("/opt/Comfy Desktop", Opts{DryRun: true}); err != nil {
-		t.Fatalf("演练时应用在运行也应当放行,得到 %v", err)
-	}
-	if err := refuseIfRunning("/opt/Comfy Desktop", Opts{}); err == nil {
-		t.Fatal("不是演练时应用在运行应当报错")
+// TestTerminateProcessesSucceedsWhenProcessLeaves checks that an app which
+// leaves lets the install continue.
+func TestTerminateProcessesSucceedsWhenProcessLeaves(t *testing.T) {
+	oldSignal, oldAlive, oldReused := signalTermFn, processAliveFn, processReusedFn
+	t.Cleanup(func() { signalTermFn, processAliveFn, processReusedFn = oldSignal, oldAlive, oldReused })
+	processReusedFn = func(process) bool { return false }
+	signalTermFn = func(int) error { return nil }
+	processAliveFn = func(int) bool { return false }
+	if err := terminateProcesses([]process{{PID: 4321, Args: "/usr/lib/chatgpt/ChatGPT"}}); err != nil {
+		t.Fatalf("进程退出后应当继续,得到 %v", err)
 	}
 }
 
-// TestRefuseIfRunningPatterns checks the pattern of every desktop channel.
-func TestRefuseIfRunningPatterns(t *testing.T) {
+// TestDesktopNeedsTerminal checks that a desktop app needs the terminal
+// exactly when sudo is going to ask for a password, never in a dry run.
+func TestDesktopNeedsTerminal(t *testing.T) {
+	if desktopNeedsTerminal(Opts{DryRun: true}) {
+		t.Error("演练时不应要终端")
+	}
+	if got, want := desktopNeedsTerminal(Opts{}), SudoNeedsPassword(); got != want {
+		t.Errorf("非演练时是否要终端 = %v,应为 %v", got, want)
+	}
+}
+
+// TestRunningAppPatterns checks the patterns of every desktop channel.
+func TestRunningAppPatterns(t *testing.T) {
 	cases := []struct {
 		name    string
-		pattern func(string) string
-		linux   string
-		darwin  string
+		pattern func(string) []string
+		linux   []string
+		darwin  []string
 	}{
-		{"chatgpt", chatgptRunningPattern, "/usr/lib/chatgpt", "/Applications/ChatGPT.app"},
-		{"claude-desktop", claudeDesktopRunningPattern, "claude-desktop", "/Applications/Claude.app"},
-		{"comfyui-desktop", comfyDesktopRunningPattern, "/opt/Comfy Desktop", "/Applications/Comfy Desktop.app"},
-		{"kimi-desktop", kimiDesktopRunningPattern, "/opt/Kimi Code", "/Applications/Kimi Code.app"},
-		{"mcode-desktop", mcodeDesktopRunningPattern, "", "/Applications/MiniMax Code.app"},
+		{"chatgpt", chatgptRunningPatterns,
+			[]string{"/usr/lib/chatgpt/ChatGPT", "/usr/lib/chatgpt/resources/codex", "!--type="},
+			[]string{"/Applications/ChatGPT.app"}},
+		{"claude-desktop", claudeDesktopRunningPatterns,
+			[]string{"/usr/lib/claude-desktop/claude-desktop", "!--type="},
+			[]string{"/Applications/Claude.app"}},
+		{"comfyui-desktop", func(goos string) []string { return runningPatterns(comfyDesktopRunningPattern(goos)) },
+			[]string{"/opt/Comfy Desktop"}, []string{"/Applications/Comfy Desktop.app"}},
+		{"kimi-desktop", func(goos string) []string { return runningPatterns(kimiDesktopRunningPattern(goos)) },
+			[]string{"/opt/Kimi Code"}, []string{"/Applications/Kimi Code.app"}},
+		{"mcode-desktop", func(goos string) []string { return runningPatterns(mcodeDesktopRunningPattern(goos)) },
+			nil, []string{"/Applications/MiniMax Code.app"}},
 	}
 	for _, c := range cases {
-		if got := c.pattern("linux"); got != c.linux {
-			t.Errorf("%s 的 linux pattern = %q,应为 %q", c.name, got, c.linux)
+		for goos, want := range map[string][]string{"linux": c.linux, "darwin": c.darwin} {
+			if got := c.pattern(goos); !slices.Equal(got, want) {
+				t.Errorf("%s 的 %s pattern = %q,应为 %q", c.name, goos, got, want)
+			}
 		}
-		if got := c.pattern("darwin"); got != c.darwin {
-			t.Errorf("%s 的 darwin pattern = %q,应为 %q", c.name, got, c.darwin)
-		}
-		if got := c.pattern("windows"); got != "" {
+		if got := c.pattern("windows"); got != nil {
 			t.Errorf("%s 的 windows pattern 应为空,得到 %q", c.name, got)
 		}
 	}
@@ -702,7 +733,6 @@ func TestDesktopChannelsDownloadOnce(t *testing.T) {
 	}
 	oldDownload, oldInstall := downloadAsFunc, installDownloadedFunc
 	t.Cleanup(func() { downloadAsFunc, installDownloadedFunc = oldDownload, oldInstall })
-	noRunningApp(t)
 	for _, c := range cases {
 		swapPlatform(t, "darwin", "arm64")
 		downloads, installs := 0, 0
@@ -740,7 +770,6 @@ func TestClaudeDesktopErrorNamesDownloadPage(t *testing.T) {
 	defer srv.Close()
 	oldDownload := downloadAsFunc
 	t.Cleanup(func() { downloadAsFunc = oldDownload })
-	noRunningApp(t)
 	downloadAsFunc = func(ctx context.Context, url, pattern, ua string) (downloaded, error) {
 		_, err := fetch(ctx, srv.URL, ua)
 		return downloaded{}, err

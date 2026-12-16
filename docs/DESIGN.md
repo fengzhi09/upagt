@@ -30,6 +30,10 @@ upagt/
   internal/agent/         Agent 注册表与各 agent 实现
   internal/agent/apt.go   apt 源、索引解析、Debian 版本比较、pool deb 校验安装
   internal/agent/desktop.go 桌面版共用:最新未知、文件类型校验、运行中检查、MSIX、各平台资产表
+  internal/agent/session.go  会话闸门、能力表、进程匹配
+  internal/agent/proctable_linux.go  直读 /proc 的进程表
+  internal/agent/proctable_darwin.go 调 ps 的进程表
+  internal/agent/proctable_other.go  其余平台的空进程表
   internal/ver/           版本号归一化与比较
   internal/manifest/      清单解析、加载、合并、平台判定
   internal/tui/           bubbletea 界面
@@ -38,6 +42,7 @@ upagt/
   scripts/release.sh      六平台交叉编译与发布
   README.md               用法、agent 表、平台矩阵、安装方式
   docs/DESIGN.md          本文件
+  docs/session-capability.md  14 个 agent 的会话能力调研与证据
   LICENSE
   .gitignore
 ```
@@ -139,7 +144,7 @@ upagt --help              帮助
 | kimi-desktop | Linux `dpkg-query` 包 `kimi-code-app`;macOS Info.plist `Kimi Code`;Windows `reg query` | `https://code.kimi.com/kimi-code/desktop/latest-linux.yml`、`latest-mac.yml`、`latest.yml` 的顶层 `version` | 下载 `https://code.kimi.com/kimi-code/desktop/download/` 下的 `KimiCode-linux-amd64.deb`、`KimiCode-mac-x64.dmg`、`KimiCode-mac-arm64.dmg`、`KimiCode-win-x64.exe` 并安装 |
 | mcode | `mcode --version` → `0.8.2` | npm `@minimax-ai/code` | `mcode update`;未安装时 Windows 走 `powershell -NoProfile -Command "irm https://filecdn.minimax.chat/public/install.ps1 | iex"`,Linux 与 macOS 走 `curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash`。已安装执行前打印提示:更新会替换正在运行的 mcode 运行时 |
 | mcode-desktop | Linux `dpkg-query` 包 `minimax-code-desktop`;macOS Info.plist `MiniMax Code`;Windows `reg query` | `https://filecdn.minimax.chat/public/minimax-agent-prod/release/latest-mac.yml`、`latest.yml` 的顶层 `version` | 按版本拼 `MiniMax%20Code-<v>.dmg`、`MiniMax%20Code-<v>-arm64.dmg`、`MiniMax%20Code%20Setup%20<v>-x64.exe`、`MiniMax%20Code%20Setup%20<v>-arm64.exe` 并安装 |
-| orca | Linux `dpkg-query -W -f='${Version}' orca-ide` | `https://api.github.com/repos/stablyai/orca/releases/latest` 的 `tag_name` 与 assets 的 `browser_download_url`;API 不可用或被限流时用 `git ls-remote --tags --refs` 取最新 tag,再按资产命名规则拼下载地址 | 下载对应平台安装包(下载链接加 `--gh-proxy` 前缀)并安装;`pgrep` 命中时提示装完要重启应用 |
+| orca | Linux `dpkg-query -W -f='${Version}' orca-ide` | `https://api.github.com/repos/stablyai/orca/releases/latest` 的 `tag_name` 与 assets 的 `browser_download_url`;API 不可用或被限流时用 `git ls-remote --tags --refs` 取最新 tag,再按资产命名规则拼下载地址 | 下载对应平台安装包(下载链接加 `--gh-proxy` 前缀)并安装;运行中时由会话闸门处理(见「v0.1.7 会话闸门」) |
 | pi | `pi --version` → `1.10.0`;不在 `PATH` 时跑托管标记里的入口 | npm `@earendil-works/pi-coding-agent` | 按安装形态分派,见下方说明 |
 | zcode | Linux `dpkg-query -W -f='${Version}' zcode` → `4.2.0-11320` | GET `https://zcode.z.ai/en`(带浏览器 UA),按平台正则取语义版本最大者 | 下载 `https://cdn-zcode.z.ai/zcode/electron/releases/<v>/<dir>-<arch>/ZCode-<v>-<suffix>.<ext>` 并安装 |
 
@@ -326,3 +331,136 @@ go build -o /tmp/upagt .
 - 不做卸载、不做安装(除各 agent 升级动作里自带的安装分支)。
 - 不做配置文件;参数与环境变量足够。
 - 不做并发升级:一次只跑一个 agent,便于看日志和失败定位。
+
+## v0.1.7 会话闸门
+
+升级前先看目标 agent 是否在运行。不运行就照旧升级;运行中按会话能力分流。
+
+### 用户决定
+
+- 运行中且不能干预的 agent:跳过升级,打印原因,不终止进程。
+- 能干预的 agent:先查会话,再发固定提示词,干预成功才终止,升级后打印恢复命令。
+- 干预失败(命令非零、发送被拒、收尾超时):中止这一条,不终止也不升级,打印原因。
+- 恢复命令只打印,由用户自己跑,upagt 不自动拉起会话。
+- 不询问是否终止;`--kill-running` 删除。
+
+### 数据形状
+
+```go
+// SessionKind 说明 upagt 能对运行中 agent 的会话做什么。
+type SessionKind int
+
+const (
+    SessionNone       SessionKind = iota // 没有会话概念
+    SessionResumeOnly                    // 只能按 id 恢复,不能向运行中的会话注入
+    SessionIntervene                     // 能注入也能恢复
+)
+
+// SessionInfo 是一个会话。
+type SessionInfo struct {
+    ID    string // 会话 id,恢复命令用它
+    PID   int    // 持有它的进程,0 表示未知
+    Label string // 展示用,例如 cwd 或名字
+    quiet  bool   // 没有进行中的回合:不发提示,照样等收尾、照样打印恢复命令
+}
+
+// Session 是一个 agent 的会话能力。
+type Session struct {
+    Kind     SessionKind
+    Patterns []string // 运行检测模式;空表示不做运行检测
+    Cwd      string   // 只认工作目录在这个路径下的进程;空表示不限
+    Why      string   // Kind 不是 SessionIntervene 时打印的跳过原因
+    List     func(ctx context.Context) ([]SessionInfo, error)
+    Intervene func(ctx context.Context, s SessionInfo, prompt string) error
+    Idle     func(ctx context.Context, s SessionInfo) (bool, error) // 收尾判断;nil 表示不可判定
+    Resume   func(s SessionInfo) string // 空字符串表示没有恢复命令
+    ResumeNote string // 没有恢复命令的会话改打印这一行
+}
+```
+
+`Agent` 加一个字段 `Session Session`。`List` 为 nil 表示这个 agent 查不了会话。
+
+模式匹配只看进程的可执行文件路径与 `argv[0]`、`argv[1]`,不看整条命令行。这样命令行里出现 agent 名不会误判,从 agent 自己的终端里跑 upagt 也不会漏判。以 `!` 开头的模式是排除项,匹配整条命令行(例如 Electron 辅助进程的 `--type=`)。只排除 upagt 自身,不排除祖先进程;进程表里同时排除其它 upagt 实例(exe 或 `argv[0]` 匹配 `(^|/)upagt$`),否则并发的 `upagt codex` 会把 codex 判成在运行。
+
+### 流程
+
+`prepareUpgrade(ctx, a, o)` 在 `UpgradeChecked` 里、`a.Upgrade` 之前跑:
+
+1. `o.DryRun` 直接放行。
+2. `procs := runningProcesses(a.Session)`;没有进程就放行。
+3. `SessionNone` 或 `SessionResumeOnly`:打印 `跳过 <name>:<Why>` 并列出进程,返回 `errSkipped`。
+4. `SessionIntervene`:
+   - `List` 为 nil 或报错:打印原因,返回 `errAborted`。
+   - 对每个会话调 `Intervene(prompt)`;任一失败:打印原因,返回 `errAborted`。
+   - `quiet` 的会话不发提示:它没有进行中的回合,发过去会凭空起一个新回合;它照样等收尾、照样打印恢复命令。提示发不出去、被拒或没发出去不算 `quiet`,按干预失败处理。一个会话都没发时打印说明后继续。
+   - 等收尾:轮询 `Idle`,最多 `settleTimeout`(60 秒);`Idle` 为 nil 时固定等 `settleGrace`(10 秒);超时按干预失败处理,返回 `errAborted`。
+   - 终止前重新抓一次进程列表;终止每个 PID 前校验它的可执行文件路径或 `argv[0]` 与抓取时一致,不一致就跳过并按终止失败处理(防 PID 复用)。`terminateProcesses` 失败返回 `errAborted`,此时也打印恢复命令。
+   - 升级成功后逐条打印 `恢复:<Resume(s)>`;`Resume` 为空时打印一行说明,`ResumeNote` 非空时打印它。
+
+提示词固定为 `upagt 即将升级本程序，请保存进度并结束当前回合`。
+
+codex 与 chatgpt 靠扫 `/proc/<pid>/fd` 定位 thread。darwin 与其它平台读不到进程打开的文件,`List` 报错,这两个条目在这些平台上一律中止。
+
+计法:`upagt all` 里跳过与中止都不计入失败,只打印;显式点名时跳过或中止都算失败并返回 1,与"不支持"的现有约定一致。
+
+汇总行加跳过计数:`完成:成功 x 个,失败 y 个,跳过 z 个`,`all` 的 z 是被闸门停下的条目数。交互界面里被闸门停下的条目标 `[跳过]` 或 `[中止]`,计数仍按失败算(界面里的勾选等同显式点名)。
+
+### 逐 agent 能力
+
+| name | Kind | 运行检测 | 干预入口 | 恢复命令 |
+|---|---|---|---|---|
+| claude | Intervene | `(^\|/)(claude\|claude\.exe)( \|$)` 与 `@anthropic-ai/claude-code/` | `claude --resume <id> "<提示词>"`(经 `script` 伪终端);只有 `background` 且 `working` 才发,其它情况中止 | `claude --resume <id>` |
+| chatgpt | Intervene | `/usr/lib/chatgpt/ChatGPT` 主进程(排除 `--type=`)与 `/usr/lib/chatgpt/resources/codex` | `codex queue --thread <uuid> --message "<提示词>"` | `codex resume <uuid>` |
+| codex | Intervene | `(^\|/)codex( \|$)`,排除 `^/usr/lib/chatgpt/` 与 `^/Applications/ChatGPT\.app/` | 同上 | 同上 |
+| orca | Intervene | `/opt/Orca/orca-ide` 与 `orca-agents` | chat:`orca-ide agent send <id> "<提示词>" --json`(要 `receipt.requestId`);终端:`orca-ide terminal send --terminal <handle> --text "<提示词>" --enter --json`(要 `send.accepted`) | 无,打印 `ResumeNote` |
+| dsh | ResumeOnly | `@deepseek-ai/dsh/lib/bin\.js` | 无 | 无(跳过升级,不丢会话) |
+| kimi | ResumeOnly | `kimi-code/dist/main\.mjs` | 无 | 无(跳过升级,不丢会话) |
+| mcode | ResumeOnly | `^minimax-code( \|$)` | 无 | 无(跳过升级,不丢会话) |
+| pi | ResumeOnly | `pi-coding-agent/dist/bundle/cli\.js` | 无 | 无(跳过升级,不丢会话) |
+| zcode | ResumeOnly | `/opt/ZCode/zcode` 与 `(^\|/)zcode-cli( \|$)`,排除 `--type=` | 无 | 无(跳过升级,不丢会话) |
+| claude-desktop | None | `/usr/lib/claude-desktop/claude-desktop`(排除 `--type=`) | 无 | 无 |
+| comfyui | None | `main.py` 且工作目录在 `~/ComfyUI` 下 | 无 | 无 |
+| comfyui-desktop | None | `/opt/Comfy Desktop` | 无 | 无 |
+| kimi-desktop | None | 现有 `kimiDesktopRunningPattern` | 无 | 无 |
+| mcode-desktop | None | 现有 `mcodeDesktopRunningPattern` | 无 | 无 |
+
+ResumeOnly 与 None 的条目不查会话、也不打印恢复命令:它们跳过升级,会话不会丢。各 agent 自己的恢复命令记在 `docs/session-capability.md`,那是调研结果,不是 upagt 的输出。
+
+`Why` 文案要点:ResumeOnly 写"没有能向运行中会话发指令的 CLI/ACP 入口,为免丢会话不终止它";None 写"没有可干预的会话入口"。
+
+### 四个可干预条目的实现要点
+
+codex 与 chatgpt 共用同一套会话定位:
+
+- `List`:扫该条目检测到的进程的 `/proc/<pid>/fd`,找 `~/.codex/thread-writer-locks/<uuid>.lock` 与 `~/.codex/sessions/**/rollout-*-<uuid>.jsonl`,取文件名里的 UUID 去重,进程号记进 `SessionInfo.PID`。任一 PID 读不到打开的文件就报错,闸门中止。
+- `Intervene`:`codex queue --thread <uuid> --message "<提示词>"`;找不到 `codex` 命令按干预失败处理。
+- `Idle`:nil,固定等 `settleGrace`。
+- `Resume`:`codex resume <uuid>`。
+
+orca:
+
+- `List`:`orca-ide agent list --json`;`truncated` 为真直接报错(看不全就不能保证都通知到)。chat 取 `orcaSessionId`;终端 agent 用 `orca-ide terminal list --json` 按 `paneKey` 找 `connected` 的句柄,找不到就跳过这个会话。只有 `state == done` 的会话置 `quiet`。
+- `Intervene`:chat 用 `orca-ide agent send <id> "<提示词>"`;终端用 `orca-ide terminal send --terminal <handle> --text "<提示词>" --enter`。
+- `Idle`:`quiet` 的会话直接算空闲;chat 用 `orca-ide agent wait <request-id> --timeout <秒> --json`(退出码 0 空闲、2 仍在跑、其它报错);终端用 `orca-ide terminal wait --terminal <handle> --for tui-idle --timeout-ms <毫秒> --json`(看 `wait.satisfied`)。
+- `Resume`:空字符串,`ResumeNote` 写明 Orca 没有按会话 id 恢复的 CLI 命令,在面板 Agent Session History 里 Resume。
+
+claude:
+
+- `List`:`claude agents --json`,取 `sessionId`、`cwd`、`kind`、`state`、`name`;输出是 `null`、不是数组或缺 `sessionId` 都报错。
+- `Intervene`:只有 `kind == background` 且 `state == working` 才发,其它情况直接返回错误(交互会话会被 `--resume` 接管或起副本;`blocked` 之类的状态发不进去)。用 `script` 分配伪终端跑 `claude --resume <sessionId> "<提示词>"`,Linux 用 util-linux 语法、macOS 用 BSD 语法;退出码 0、未超时、输出含 `Sent your prompt to the background session` 且不含 `was not sent` 才算成功;`script` 不可用按干预失败处理。超时由 `claudeInterveneTimeout`(60 秒)限定。claude 不设 `quiet`。
+- `Idle`:轮询 `claude agents --json`,该 `sessionId` 不在列表里或 `state` 不是 working 即视为收尾。
+- `Resume`:`claude --resume <sessionId>`。
+
+### 接缝与测试
+
+- `processTableFn`、`runningProcessesFn`、`terminateProcessesFn`、`signalTermFn`、`processAliveFn`、`processRowFn`、`processReusedFn`、`sessionCommandFn`、`procOpenFilesFn` 保持可替换,测试不得终止真实进程、不得跑真实命令。
+- `List`、`Intervene`、`Idle` 通过能力表注入,测试用假实现覆盖:跳过、中止、干预成功、干预失败、收尾超时、终止失败、恢复打印。
+- 运行检测只排除 upagt 自身与其它 upagt 实例,不排除祖先,模式不能只靠 `pgrep -f` 的裸输出。
+- claude 的干预需要真实终端:用 `script` 分配伪终端,读到 `Sent your prompt to the background session` 视为成功,读到 `was not sent` 或超时视为失败;`script` 不可用时按干预失败处理。
+- 终止只发 SIGTERM,最多等 `terminateTimeout`,不发 SIGKILL。
+- 运行检测的测试:命令行里带 agent 名的包装进程不算;从 agent 自己的终端里跑 upagt 时,祖先里的真实实例要算;`!` 排除项生效;`Cwd` 生效。
+- 汇总行与界面标签的测试:跳过计数与 `[跳过]`、`[中止]` 标签。
+- 四个可干预条目的 `List`、`Intervene`、`Idle`、`Resume` 都通过可替换接缝注入,测试用假进程表与假命令覆盖,不联网、不发真实消息、不终止真实进程。
+- 终止前重抓与 PID 复用校验的测试。
+- `quiet` 只表示没有进行中的回合;提示发不出去必须是 `Intervene` 错误,测试要覆盖两者的区别。
+

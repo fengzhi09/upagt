@@ -59,9 +59,6 @@ var kimiDesktopAgent = Agent{
 		return kimiDesktopVersion(ctx, o)
 	},
 	Upgrade: func(ctx context.Context, o Opts) error {
-		if err := refuseIfRunning(kimiDesktopRunningPattern(runtimeGOOS()), o); err != nil {
-			return err
-		}
 		if url, ok := manifestURL(o, "kimi-desktop"); ok {
 			return installAsset(ctx, o, url)
 		}
@@ -73,6 +70,11 @@ var kimiDesktopAgent = Agent{
 	},
 	// Installing the deb needs root, and sudo may ask for a password.
 	Interactive: func(ctx context.Context, o Opts) bool {
-		return !o.DryRun && SudoNeedsPassword()
+		return desktopNeedsTerminal(o)
+	},
+	Session: Session{
+		Kind:     SessionNone,
+		Patterns: runningPatterns(kimiDesktopRunningPattern(runtimeGOOS())),
+		Why:      whyNone,
 	},
 }

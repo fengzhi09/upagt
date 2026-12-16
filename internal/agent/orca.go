@@ -183,9 +183,9 @@ var orcaAgent = Agent{
 			}
 			url = u
 		}
-		if runtimeGOOS() != "windows" && processRunningFn("/opt/Orca/orca-ide") {
-			fmt.Fprintln(o.Out, "提示:Orca 正在运行,安装完成后需要重启应用。")
-		}
 		return installAsset(ctx, o, url)
 	},
+	// Orca is an IDE: the agents it drives keep their sessions, and the
+	// orca-ide command can send to them.
+	Session: orcaSession([]string{"/opt/Orca/orca-ide", "orca-agents"}),
 }

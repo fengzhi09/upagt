@@ -104,6 +104,47 @@ pi 的升级命令按安装形态选,只认能确定的布局,认不出就不猜
 
 pi 的 `sudo` 规则与其它 npm 类 agent 不同:其它 agent 一律带 `sudo`,pi 只在全局前缀不可写时带。
 
+## 运行中的 agent 与会话
+
+升级会替换正在运行的程序,会话会丢。所以升级前先看目标 agent 是否在运行,不运行就照旧升级。
+
+运行检测读本机进程表,模式只匹配进程的可执行文件路径与 `argv[0]`、`argv[1]`,不看整条命令行:命令行里带 agent 名的包装进程不算,从 agent 自己的终端里跑 upagt 也不会漏判。以 `!` 开头的模式是排除项,匹配整条命令行(例如 Electron 辅助进程的 `--type=`)。只排除 upagt 自身与其它 upagt 实例,不排除祖先。
+
+按会话能力分三类:
+
+| 类别 | 行为 | 条目 |
+|---|---|---|
+| 可干预且可恢复 | 查会话、发收尾提示、等收尾、终止、升级、打印恢复命令 | claude、chatgpt、codex、orca |
+| 只能恢复 | 跳过升级,打印原因与运行中的进程,不终止 | dsh、kimi、mcode、pi、zcode |
+| 没有会话入口 | 同上 | claude-desktop、comfyui、comfyui-desktop、kimi-desktop、mcode-desktop |
+
+可干预条目的流程:
+
+1. 查会话。查不了或查询失败就中止这一条,不终止进程。
+2. 向每个会话发固定提示词 `upagt 即将升级本程序，请保存进度并结束当前回合`。没有进行中的回合的会话不发(发过去会凭空起一个新回合),照样等收尾、照样打印恢复命令。
+3. 等收尾:能判断空闲的条目最多等 60 秒,不能判断的固定等 10 秒。超时按干预失败处理。
+4. 终止:重新抓一次进程,逐个校验 PID 还是抓取时的那个程序(防 PID 复用),只发 SIGTERM,最多等 5 秒,不发 SIGKILL。
+5. 升级,成功后逐条打印 `恢复:<命令>`。恢复命令只打印,upagt 不自动拉起会话;没有恢复命令的条目打印一行说明。
+
+干预失败(命令退出码非零、发送被拒、提示没发出去、收尾超时、终止失败)一律中止这一条:不终止进程,不升级,打印原因。
+
+各条目实际用的命令:
+
+| 条目 | 查会话 | 发提示 | 判断收尾 | 恢复 |
+|---|---|---|---|---|
+| codex、chatgpt | 扫进程打开的文件,找 `~/.codex/thread-writer-locks/<uuid>.lock` 与 `~/.codex/sessions/**/rollout-*-<uuid>.jsonl` | `codex queue --thread <uuid> --message <提示词>` | 判断不了,固定等 10 秒 | `codex resume <uuid>` |
+| orca | `orca-ide agent list --json`;终端 agent 再用 `orca-ide terminal list --json` 找句柄 | chat:`orca-ide agent send <id> <提示词> --json`;终端:`orca-ide terminal send --terminal <handle> --text <提示词> --enter --json` | chat:`orca-ide agent wait <request-id>`;终端:`orca-ide terminal wait --terminal <handle> --for tui-idle` | 没有 CLI 入口,打印说明:在面板 Agent Session History 里 Resume |
+| claude | `claude agents --json` | 用 `script` 分配伪终端跑 `claude --resume <sessionId> "<提示词>"`,读到 `Sent your prompt to the background session` 才算成功 | 轮询 `claude agents --json`,会话不在列表里或状态不是 `working` 即收尾 | `claude --resume <sessionId>` |
+
+claude 只在会话是 `background` 且状态是 `working` 时才发提示;交互会话与其它状态(例如等用户回答的 `blocked`)一律算发不出去,中止这一条,不终止进程。
+
+计法:`upagt all` 里跳过与中止都不计入失败,只打印,汇总行多一个跳过计数;显式点名时跳过或中止都算失败并返回 1。交互界面里被闸门停下的条目标 `[跳过]` 或 `[中止]`,计数仍按失败算。`--dry-run` 不做运行检测。
+
+平台差异:
+
+- Linux 直读 `/proc`。
+- macOS 用 `ps`:读不到进程的工作目录,所以只靠工作目录判定的 comfyui 在 macOS 上永远判成没在运行;也读不到进程打开的文件,所以 codex 与 chatgpt 在 macOS 上查不了会话,一律中止。
+- Windows 没有进程表,一律视为没有 agent 在运行,闸门不会拦升级。
 ## 桌面版
 
 五个桌面版是独立条目,与 CLI 并列:`upagt chatgpt`、`upagt claude-desktop`、`upagt all` 一起升。条目按厂商声明的平台写进 `agents.json`,本机不支持的显示"不支持"。
@@ -126,15 +167,53 @@ Linux 上三个条目走官方 apt 源:
 
 安装前的检查与版本比较:
 
-- 应用还在运行时拒绝安装,提示先退出应用;`--dry-run` 不做这个检查。
+- 应用还在运行时由会话闸门跳过并打印原因(见「运行中的 agent 与会话」);`--dry-run` 不做运行检测。
 - 下载的文件按服务端给的文件名或最终 URL 核对扩展名,类型不符就拒绝安装,避免把 AppImage 当 dmg 装。
 - Linux 上的版本比较用 Debian 规则:优先 `dpkg --compare-versions`,dpkg 不可用时退回 epoch 加语义版本,所以 `0.14.6-2` 比 `0.14.6-1` 新。
 
-## 平台支持
+## 支持矩阵
 
-平台矩阵的唯一权威来源是仓库里的 `agents.json`。某个 agent 不支持当前平台时,`status` 与交互界面都显示"不支持",并且不联网查询、不执行升级。
+当前发布版本 v0.1.7,六个平台各有一个静态编译产物。平台矩阵的唯一权威来源是仓库里的 `agents.json`,下表是它的当前内容。✓ 表示清单声明支持,upagt 会查询并升级;— 表示声明不支持,`status` 与交互界面显示"不支持",不联网也不升级,`upagt all` 跳过且不计入失败,显式点名才报错退出 1。
 
-目前 9 个 CLI 在六个平台(linux、darwin、windows 各 amd64 与 arm64)都有对应产物;Orca 与 ZCode 的 12 个下载地址已逐一验证可下载。五个桌面版按厂商声明的平台写进清单:chatgpt 与 claude-desktop 是六个平台;comfyui-desktop 没有 darwin/amd64;kimi-desktop 没有 linux/arm64 与 windows/arm64;mcode-desktop 只有 darwin 与 windows。所以在 linux/arm64 上 kimi-desktop 与 mcode-desktop 显示"不支持"。收窄支持范围不需要改代码,改 `agents.json` 即可。
+upagt 总是安装各渠道的最新版本,没有版本可选。要固定版本或换下载地址,用 `--manifest` 里的 `version` 与 `url`。收窄支持范围不需要改代码,改 `agents.json` 即可。
+
+### 系统与版本要求
+
+| 系统 | 架构 | upagt 产物 | 升级动作还需要的工具 | 最低系统版本 |
+|---|---|---|---|---|
+| Linux | amd64、arm64 | `upagt_<版本>_linux_<arch>.tar.gz` | `dpkg-query`、`apt-get`(装 deb 需要 `sudo`);claude-desktop 还要 `gpg` | 未验证 |
+| macOS | amd64、arm64 | `upagt_<版本>_darwin_<arch>.tar.gz` | `hdiutil`、`defaults`、`ps`(运行中检查) | 未验证 |
+| Windows | amd64、arm64 | `upagt_<版本>_windows_<arch>.zip` | `powershell`(MSIX 的 `Add-AppxPackage` 与 `Get-AppxPackage`)、`reg` | 未验证 |
+
+产物是 `CGO_ENABLED=0` 的静态二进制,不依赖运行时。最低系统版本没有验证过,本机只在 linux/arm64 上实测。源码构建需要 Go 1.27.5(`go.mod` 的 `go` 指令),依赖只有标准库与 `charm.land/bubbletea/v2`、`charm.land/bubbles/v2`。
+
+### CLI(9 个)
+
+| agent | linux/amd64 | linux/arm64 | darwin/amd64 | darwin/arm64 | windows/amd64 | windows/arm64 | 升级通道 |
+|---|---|---|---|---|---|---|---|
+| claude | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | npm |
+| codex | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | npm |
+| comfyui | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | git |
+| dsh | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | npm |
+| kimi | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | npm |
+| mcode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | `mcode update`;未安装时官方安装脚本 |
+| orca | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | GitHub Release 下载,可用 `--gh-proxy` |
+| pi | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | 官方入口或 npm;未安装时官方安装脚本 |
+| zcode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | 官方 CDN 下载 |
+
+Orca 与 ZCode 的 12 个下载地址已逐一验证可下载。
+
+### 桌面版(5 个)
+
+| agent | linux/amd64 | linux/arm64 | darwin/amd64 | darwin/arm64 | windows/amd64 | windows/arm64 | Linux 通道 | macOS 通道 | Windows 通道 |
+|---|---|---|---|---|---|---|---|---|---|
+| chatgpt | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | apt 源 | dmg | MSIX |
+| claude-desktop | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | apt 源,upagt 写 keyring 与源 | dmg | exe |
+| comfyui-desktop | ✓ | ✓ | — | ✓ | ✓ | ✓ | apt 源 | dmg | exe |
+| kimi-desktop | ✓ | — | ✓ | ✓ | ✓ | — | 下载 deb 后用 apt 装 | dmg | exe |
+| mcode-desktop | — | — | ✓ | ✓ | ✓ | ✓ | 没有 Linux 版 | dmg | exe |
+
+桌面版在 macOS 与 Windows 上多数没有可查询的最新版本接口,状态显示"最新未知"。
 
 ## agents.json
 
@@ -195,6 +274,9 @@ scripts/release.sh v0.1.0
 - 桌面版的单元测试:apt 索引解析(取最新、epoch、跳过解析不了的版本、拒绝危险 pool 路径、返回 SHA256)、Debian 版本比较、pool deb 的 SHA256 校验、key 指纹校验、下载文件类型校验、五个条目在各平台的资产表。
 - chatgpt 与 claude-desktop 两个 apt 源的 arm64 真实索引用 `parseAptPackages` 解析过,拿到的版本与 pool 文件名与官方源一致。
 - 交互界面 14 行在 100x24、80x24、100x19(列表窗口化,出现"下面还有 7 个")与 60x20 的渲染。
+- v0.1.7 会话闸门:`go vet`、`go test ./...`、`go test -race ./...`、六平台交叉编译;`status` 14 行;`--dry-run all` 成功 12 失败 0 跳过 0,退出码 0。
+- 受限 PATH 下真实模式跑 mcode:被闸门跳过,打印原因与运行中的进程,进程没有被终止,退出码 1。
+- 四个可干预条目的查会话、发提示、判断收尾、终止前重抓、PID 复用校验、排除其它 upagt 实例,全部由假进程表与假命令的单元测试覆盖。
 
 未验证:
 
@@ -209,6 +291,9 @@ scripts/release.sh v0.1.0
 - claude.ai 的 macOS 与 Windows redirect 地址从本机返回 403,这条链路无法在本机验证;错误信息里写了官方下载页 `https://claude.ai/download`。
 - 写 apt 源与 keyring、gpg 指纹校验、真实 pool deb 的下载与 SHA256 校验:本机只跑过 `--dry-run` 与单元测试,没有用 sudo 写 `/etc/apt`。
 - kimi-desktop 与 mcode-desktop 在本机 linux/arm64 属于"不支持",它们的安装路径只经过单元测试。
+- 向真实会话投递收尾提示:`codex queue`、`orca-ide agent send`、`orca-ide terminal send`、`claude --resume` 都没有实测,只经过假接缝的单元测试。
+- 真实模式下跑 claude、chatgpt、codex、orca 这四个条目:本机有别的项目在跑 codex 与 claude 会话,ChatGPT 桌面版也在运行,所以没有跑。
+- macOS 的 BSD `script` 语法:只有单元测试覆盖,本机没有 macOS。
 
 已知限制:
 
@@ -231,8 +316,12 @@ scripts/release.sh v0.1.0
 - 版本能解析的条目里只要 `Filename` 含 `..` 或以 `/` 开头,整条通道直接报错,不做跳过。这是有意的失败关闭。版本解析不了的条目会先被跳过,不走文件名校验;这类条目不会被选中也不会被下载。
 - 没有 dpkg 的机器上,Debian 版本比较退回 epoch 加语义版本,只改修订号的升级会被判成"已是最新";apt 通道本身依赖 dpkg,所以这条路径基本只在测试里出现。
 - `splitEpoch` 遇到非数字前缀的 epoch(例如 `x:1.0`)会丢掉前缀当 epoch 0;当前 14 个条目不会产生这种版本。
-- Windows 上没有运行中检查(`pgrep` 不存在,一律视为没在运行)。macOS 上只能排除直接父进程,因为 `/proc` 不存在,upagt 自己的命令行里带 agent 名时可能误判成应用在运行。
-- claude-desktop 在 Linux 的运行检查用裸串 `claude-desktop`,同名进程会被误判成应用在运行。
+- Windows 上进程表为空(既没有 `/proc` 也没有 BSD `ps`),一律视为没有 agent 在运行,会话闸门不会拦升级。
+- macOS 的进程表来自 `ps -axo pid=,comm=` 与 `ps -axo pid=,args=`:工作目录读不到,所以只靠工作目录判定的 comfyui 在 macOS 上永远判成没在运行;`args` 按空格切分,带空格的参数会被拆开。本机没有 macOS,这两条没验证过。
+- claude-desktop 在 Linux 的运行检查匹配 `/usr/lib/claude-desktop/claude-desktop` 并排除带 `--type=` 的 Electron 辅助进程;从别的前缀启动的同名程序判不出在运行。
+- claude 只要有会话不是 `background` 或状态不是 `working`,整条就中止而不升级,所以本机有 claude 会话时 `upagt claude` 多数会中止。
+- codex 与 chatgpt 对没有进行中的回合的 thread 也会排队发提示,可能起一个新回合;这条没有实测。
+- orca 的终端 agent 靠 `paneKey` 找终端句柄,终端已断开或找不到时这个会话被跳过,不中止。
 - macOS 装 dmg 用 `hdiutil attach -nobrowse -quiet`,输出为空时会报"hdiutil 没有返回挂载点";本机没有 macOS,这条没验证过。
 - 非交互 `status` 的表头按 rune 计数补空格,中文表头比数据行宽,第二与第三列的表头比数据靠右 4 列与 8 列;交互界面按显示宽度对齐,不受影响。
 - 下载用的是没有超时的 `http.Client`(`downloadAs`),服务器挂住时 upagt 会一直等;只有读索引与清单的 `fetch` 带 60 秒超时。

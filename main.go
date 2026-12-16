@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -163,6 +164,12 @@ func run(args []string) int {
 	return upgrade(o.names, opts)
 }
 
+// printBanner writes the first line of the run: the version of upagt and
+// what it does.
+func printBanner(w io.Writer) {
+	fmt.Fprintln(w, tui.Banner(version))
+}
+
 // loadManifest resolves the manifest: an explicit source wins, otherwise the
 // default sources are tried in order over the embedded copy.
 func loadManifest(ctx context.Context, explicit string) (*manifest.Manifest, error) {
@@ -221,6 +228,7 @@ func showStatus(names []string, all bool, opts agent.Opts) int {
 // query interface shows "最新未知" instead of a failed query: the agent is
 // installed, only the newest version cannot be read.
 func printStatus(agents []agent.Agent, opts agent.Opts) int {
+	printBanner(os.Stdout)
 	fmt.Printf("清单: %s\n", opts.Manifest.Source)
 	fmt.Printf("%-16s %-22s %-22s %s\n", "NAME", "当前版本", "最新版本", "状态")
 	for _, a := range agents {
@@ -245,6 +253,7 @@ func upgradeAll(agents []agent.Agent, opts agent.Opts) int {
 	if opts.Out == nil {
 		opts.Out = os.Stdout
 	}
+	printBanner(opts.Out)
 	supported := make([]agent.Agent, 0, len(agents))
 	var skipped []string
 	for _, a := range agents {
@@ -257,10 +266,14 @@ func upgradeAll(agents []agent.Agent, opts agent.Opts) int {
 	if len(skipped) > 0 {
 		fmt.Fprintf(opts.Out, "跳过 %s:当前平台 %s 不支持\n", strings.Join(skipped, " "), agent.Platform())
 	}
-	return upgradeAgents(supported, opts)
+	return upgradeAgents(supported, opts, true)
 }
 
 func upgrade(names []string, opts agent.Opts) int {
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	printBanner(opts.Out)
 	agents := make([]agent.Agent, 0, len(names))
 	for _, n := range names {
 		a, ok := agent.Lookup(n)
@@ -270,15 +283,25 @@ func upgrade(names []string, opts agent.Opts) int {
 		}
 		agents = append(agents, a)
 	}
-	return upgradeAgents(agents, opts)
+	return upgradeAgents(agents, opts, false)
 }
 
-func upgradeAgents(agents []agent.Agent, opts agent.Opts) int {
+// stoppedByGate reports whether the error is the session gate leaving a
+// running agent alone instead of upgrading it.
+func stoppedByGate(err error) bool {
+	return errors.Is(err, agent.ErrSkipped) || errors.Is(err, agent.ErrAborted)
+}
+
+// upgradeAgents upgrades the agents one after the other. Under all, an agent
+// the session gate skipped or aborted is only reported, the same way an
+// unsupported platform is: the gate already said why, and the user asked for
+// everything, not for that one by name. Named, the same agent is a failure.
+func upgradeAgents(agents []agent.Agent, opts agent.Opts, all bool) int {
 	if opts.Out == nil {
 		opts.Out = os.Stdout
 	}
 	ctx := context.Background()
-	failed := 0
+	failed, skipped := 0, 0
 	for _, a := range agents {
 		fmt.Fprintf(opts.Out, "\n=== %s ===\n", a.Name)
 		cur, latest, st, err := agent.Evaluate(ctx, a, opts)
@@ -288,7 +311,12 @@ func upgradeAgents(agents []agent.Agent, opts agent.Opts) int {
 			fmt.Fprintf(opts.Out, "%s → %s (%s)\n", orDash(cur), orDash(latest), st)
 		}
 		fmt.Fprintf(opts.Out, "动作: %s\n", agent.ActionFor(st))
-		if err := a.UpgradeVerified(ctx, opts); err != nil {
+		err = a.UpgradeVerified(ctx, opts)
+		if err != nil && all && stoppedByGate(err) {
+			skipped++
+			continue
+		}
+		if err != nil {
 			fmt.Fprintf(opts.Out, "✗ %s 失败: %v\n", a.Name, err)
 			failed++
 			continue
@@ -299,17 +327,17 @@ func upgradeAgents(agents []agent.Agent, opts agent.Opts) int {
 		}
 		fmt.Fprintf(opts.Out, "✓ %s 完成\n", a.Name)
 	}
-	succeeded := len(agents) - failed
+	succeeded := len(agents) - failed - skipped
 	label := "完成"
 	if opts.DryRun {
 		label = "演练结束"
 	}
 	if failed > 0 {
 		fmt.Fprintf(opts.Out, "\n%d 个 agent 失败。\n", failed)
-		fmt.Fprintf(opts.Out, "%s:成功 %d 个,失败 %d 个\n", label, succeeded, failed)
+		fmt.Fprintf(opts.Out, "%s:成功 %d 个,失败 %d 个,跳过 %d 个\n", label, succeeded, failed, skipped)
 		return 1
 	}
-	fmt.Fprintf(opts.Out, "\n%s:成功 %d 个,失败 %d 个\n", label, succeeded, failed)
+	fmt.Fprintf(opts.Out, "\n%s:成功 %d 个,失败 %d 个,跳过 %d 个\n", label, succeeded, failed, skipped)
 	return 0
 }
 
@@ -318,7 +346,7 @@ func unknown(name string) {
 }
 
 func runTUI(opts agent.Opts) int {
-	p := tea.NewProgram(tui.New(agent.All, opts))
+	p := tea.NewProgram(tui.New(agent.All, opts, tui.Banner(version)))
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "界面运行失败:", err)
 		return 1

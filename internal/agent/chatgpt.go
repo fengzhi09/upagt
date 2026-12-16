@@ -49,9 +49,6 @@ var chatgptAgent = Agent{
 		return v, err
 	},
 	Upgrade: func(ctx context.Context, o Opts) error {
-		if err := refuseIfRunning(chatgptRunningPattern(runtimeGOOS()), o); err != nil {
-			return err
-		}
 		if url, ok := manifestURL(o, "chatgpt"); ok {
 			return installURL(ctx, o, url, chatgptKind(runtimeGOOS()))
 		}
@@ -71,20 +68,23 @@ var chatgptAgent = Agent{
 	},
 	// Installing the deb needs root, and sudo may ask for a password.
 	Interactive: func(ctx context.Context, o Opts) bool {
-		return !o.DryRun && SudoNeedsPassword()
+		return desktopNeedsTerminal(o)
 	},
+	Session: codexSession(chatgptRunningPatterns(runtimeGOOS())),
 }
 
-// chatgptRunningPattern returns the pattern that matches the running ChatGPT
-// app on the platform, or an empty string when the platform has none.
-func chatgptRunningPattern(goos string) string {
+// chatgptRunningPatterns returns the patterns that match the running ChatGPT
+// app on the platform, empty when the platform has none. On Linux the codex
+// servers bundled with the app are part of it, while the Electron helpers
+// are left out: they are children of the main process and go away with it.
+func chatgptRunningPatterns(goos string) []string {
 	switch goos {
 	case "linux":
-		return "/usr/lib/chatgpt"
+		return []string{"/usr/lib/chatgpt/ChatGPT", "/usr/lib/chatgpt/resources/codex", excludePrefix + "--type="}
 	case "darwin":
-		return "/Applications/ChatGPT.app"
+		return []string{"/Applications/ChatGPT.app"}
 	}
-	return ""
+	return nil
 }
 
 // chatgptKind returns the package kind of the platform channel: a deb on

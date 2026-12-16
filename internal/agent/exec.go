@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -9,8 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -315,65 +316,125 @@ func installDownloadedDmg(ctx context.Context, o Opts, path string) error {
 	return nil
 }
 
-// processRunning reports whether a process matches the pattern.
-func processRunning(pattern string) bool {
-	out, err := exec.Command("pgrep", "-f", pattern).Output()
+// process is one running process that matched a pattern.
+type process struct {
+	// PID is the process id.
+	PID int
+	// Args is the command line of the process.
+	Args string
+	// Exe is the executable and Argv0 the name the process was started
+	// under, both as they were when the process was grabbed. They tell it
+	// from whatever owns its id by the time it is signaled.
+	Exe   string
+	Argv0 string
+}
+
+// terminateTimeout is how long a terminated process may take to leave.
+var terminateTimeout = 5 * time.Second
+
+// terminateProcessesFn is the termination action. It is a variable so a
+// test can replace it and never kill a real process.
+var terminateProcessesFn = terminateProcesses
+
+// signalTermFn asks a process to quit. It is a variable so a test can
+// replace it.
+var signalTermFn = signalTerm
+
+// processAliveFn reports whether a process still runs. It is a variable so
+// a test can replace it.
+var processAliveFn = processAlive
+
+// processRowFn looks a process up in the process table. It is a variable so
+// a test can replace it.
+var processRowFn = processRow
+
+// processReusedFn reports whether the id of a grabbed process has passed to
+// another program since. It is a variable so a test can replace it.
+var processReusedFn = processReused
+
+func processRow(pid int) (proc, bool) {
+	for _, p := range processTableFn() {
+		if p.PID == pid {
+			return p, true
+		}
+	}
+	return proc{}, false
+}
+
+// processReused reports whether the id of a grabbed process now belongs to
+// another program. A process that has left is not reused: there is nothing
+// left to signal, and signaling its id fails harmlessly.
+func processReused(p process) bool {
+	row, ok := processRowFn(p.PID)
+	return ok && !sameProgram(p, row)
+}
+
+// sameProgram tells whether a grabbed process and a table row are the same
+// program. The executable decides wherever both sides have one; a process
+// whose executable cannot be read is known by the name it was started
+// under.
+func sameProgram(p process, row proc) bool {
+	if p.Exe != "" && row.Exe != "" {
+		return p.Exe == row.Exe
+	}
+	return p.Argv0 != "" && p.Argv0 == firstArg(row.Argv)
+}
+
+// terminateProcesses asks the processes to quit and waits until they are
+// gone. It never kills: a process that ignores the request fails the
+// install instead of being forced out. Every id is checked before the first
+// signal, so one that has been reused leaves the others running too.
+func terminateProcesses(procs []process) error {
+	for _, p := range procs {
+		if processReusedFn(p) {
+			return fmt.Errorf("终止失败:进程 %d 已不是抓取时的那个程序(可能 PID 被复用),未终止它", p.PID)
+		}
+	}
+	for _, p := range procs {
+		if err := signalTermFn(p.PID); err != nil {
+			return fmt.Errorf("终止 %d 失败: %w", p.PID, err)
+		}
+	}
+	deadline := time.Now().Add(terminateTimeout)
+	for {
+		alive := false
+		for _, p := range procs {
+			if processAliveFn(p.PID) {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("终止失败:进程在 %s 内没有退出", terminateTimeout)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// signalTerm asks a process to quit. It never sends SIGKILL, so an app
+// that wants to save its state still can.
+func signalTerm(pid int) error {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	err = p.Signal(syscall.SIGTERM)
+	if errors.Is(err, os.ErrProcessDone) {
+		return nil
+	}
+	return err
+}
+
+// processAlive reports whether a process still runs.
+func processAlive(pid int) bool {
+	p, err := os.FindProcess(pid)
 	if err != nil {
 		return false
 	}
-	for _, field := range strings.Fields(string(out)) {
-		pid, err := strconv.Atoi(field)
-		if err != nil {
-			continue
-		}
-		// The command line that started upagt often carries the name of
-		// the agent it upgrades, so upagt and the shells above it never
-		// count as the running app.
-		if pid == os.Getpid() || isAncestorProcess(pid) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-// processRunningFn is the process check. It is a variable so a test can
-// replace it.
-var processRunningFn = processRunning
-
-// isAncestorProcess reports whether pid is a parent of this process.
-func isAncestorProcess(pid int) bool {
-	for p := os.Getppid(); p > 1; p = parentProcessID(p) {
-		if p == pid {
-			return true
-		}
-	}
-	return false
-}
-
-// parentProcessID returns the parent of pid, or 1 on a platform that does not
-// expose the process tree.
-func parentProcessID(pid int) int {
-	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if err != nil {
-		return 1
-	}
-	// The command name in parentheses may contain spaces, so the fields
-	// after the last parenthesis are the reliable ones.
-	s := string(data)
-	i := strings.LastIndexByte(s, ')')
-	if i < 0 {
-		return 1
-	}
-	fields := strings.Fields(s[i+1:])
-	if len(fields) < 2 {
-		return 1
-	}
-	ppid, err := strconv.Atoi(fields[1])
-	if err != nil {
-		return 1
-	}
-	return ppid
+	return p.Signal(syscall.Signal(0)) == nil
 }
 
 func binaryVersion(bin string) func(context.Context) (string, error) {

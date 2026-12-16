@@ -71,4 +71,14 @@ var comfyuiAgent = Agent{
 		}
 		return run(ctx, o, "git", "-C", comfyDir, "pull")
 	},
+	Session: Session{
+		Kind: SessionNone,
+		// The server is usually started from inside the checkout as
+		// "python main.py", which leaves the checkout out of the command
+		// line. The working directory is what tells it from any other
+		// python program with a main.py entry.
+		Patterns: []string{`(^|/)python[0-9.]*$`, `(^|/)main\.py$`},
+		Cwd:      comfyDir,
+		Why:      whyNone,
+	},
 }

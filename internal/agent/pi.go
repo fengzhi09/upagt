@@ -228,6 +228,11 @@ var piAgent = Agent{
 		return npmLatest(ctx, piPkg)
 	},
 	Interactive: func(ctx context.Context, o Opts) bool { return !o.DryRun && piLocate().Kind == piAbsent },
+	Session: Session{
+		Kind:     SessionResumeOnly,
+		Patterns: []string{`pi-coding-agent/dist/bundle/cli\.js`},
+		Why:      whyResumeOnly,
+	},
 	Upgrade: func(ctx context.Context, o Opts) error {
 		ins := piLocate()
 		switch ins.Kind {

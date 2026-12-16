@@ -16,7 +16,7 @@ import (
 )
 
 func testModel() Model {
-	m := New(nil, agent.Opts{Out: io.Discard})
+	m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 	m.rows = []row{
 		{name: "alpha", state: agent.StateUpgradable},
 		{name: "beta", state: agent.StateUpToDate},
@@ -186,10 +186,25 @@ func TestUpgradeMsgLogsActionTag(t *testing.T) {
 			msg:  upgradeMsg{name: "ghost"},
 			want: "✓ ghost [未知] 完成",
 		},
+		{
+			// The tag says what the gate did instead of the action that
+			// never ran. Ticking the row is naming the agent, so the stop
+			// still counts as a failure.
+			name: "gate skip is tagged and counts as a failure",
+			rows: []row{{name: "delta", state: agent.StateUpgradable, selected: true}},
+			msg:  upgradeMsg{name: "delta", err: fmt.Errorf("%w delta:没有可干预的会话入口", agent.ErrSkipped)},
+			want: "✗ delta [跳过] 失败: 跳过 delta:没有可干预的会话入口",
+		},
+		{
+			name: "gate abort is tagged and counts as a failure",
+			rows: []row{{name: "epsilon", state: agent.StateUpToDate, selected: true}},
+			msg:  upgradeMsg{name: "epsilon", err: fmt.Errorf("%w epsilon:查不了运行中的会话,未终止进程", agent.ErrAborted)},
+			want: "✗ epsilon [中止] 失败: 中止 epsilon:查不了运行中的会话,未终止进程",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			m := New(nil, agent.Opts{Out: io.Discard, DryRun: c.dryRun})
+			m := New(nil, agent.Opts{Out: io.Discard, DryRun: c.dryRun}, Banner("0.1.6"))
 			m.rows = c.rows
 			m.pending = 0
 			m.running = true
@@ -197,6 +212,13 @@ func TestUpgradeMsgLogsActionTag(t *testing.T) {
 			got := next.(Model)
 			if len(got.log) == 0 || got.log[0] != c.want {
 				t.Fatalf("m.log = %v, want first line %q", got.log, c.want)
+			}
+			wantFail := 0
+			if c.msg.err != nil {
+				wantFail = 1
+			}
+			if got.fail != wantFail || got.ok != 1-wantFail {
+				t.Fatalf("计数应为成功 %d 失败 %d,实际成功 %d 失败 %d", 1-wantFail, wantFail, got.ok, got.fail)
 			}
 		})
 	}
@@ -219,6 +241,27 @@ func TestViewAltScreenAndWindowSize(t *testing.T) {
 	got := next.(Model)
 	if got.width != 60 || got.height != 30 {
 		t.Fatalf("WindowSizeMsg 应覆盖尺寸为 60x30,实际 %dx%d", got.width, got.height)
+	}
+}
+
+// The title line is the banner: the version and what upagt does. It has
+// to stay one line, so the height budget of the interface does not change.
+func TestViewTitleIsTheBanner(t *testing.T) {
+	m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
+	lines := viewLines(m)
+	if len(lines) == 0 {
+		t.Fatal("视图不应为空")
+	}
+	title := lines[0]
+	if !strings.Contains(title, "0.1.6") {
+		t.Fatalf("标题行应当含版本号,实际 %q", title)
+	}
+	if !strings.Contains(title, "查看并升级本机的 AI Agent CLI 与官方桌面版") {
+		t.Fatalf("标题行应当含功能说明,实际 %q", title)
+	}
+	short := viewLines(New(nil, agent.Opts{Out: io.Discard}, "upagt"))
+	if len(lines) != len(short) {
+		t.Fatalf("横幅占的行数应当与短标题相同,实际 %d 与 %d", len(lines), len(short))
 	}
 }
 
@@ -277,7 +320,7 @@ func TestDisplayWidthAndTruncate(t *testing.T) {
 
 func TestMainProgressAndSummary(t *testing.T) {
 	newThree := func(dryRun bool) Model {
-		m := New(nil, agent.Opts{Out: io.Discard, DryRun: dryRun})
+		m := New(nil, agent.Opts{Out: io.Discard, DryRun: dryRun}, Banner("0.1.6"))
 		m.rows = []row{
 			{name: "alpha", state: agent.StateUpgradable, selected: true},
 			{name: "beta", state: agent.StateNotInstalled, selected: true},
@@ -418,11 +461,45 @@ func TestSubProgressAndOutputBuffer(t *testing.T) {
 	}
 }
 
+func TestSubProgressShowsResultTagWhenNotRunning(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"gate skip", fmt.Errorf("%w alpha:没有可干预的会话入口", agent.ErrSkipped), "子进度:✗ alpha [跳过]"},
+		{"gate abort", fmt.Errorf("%w alpha:查不了运行中的会话,未终止进程", agent.ErrAborted), "子进度:✗ alpha [中止]"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := testModel()
+			m.lookup = fakeLookup(agent.Agent{Name: "alpha"})
+			m.runUpgrade = func(context.Context, agent.Agent, agent.Opts) error { return nil }
+			m.sudoNeedsPassword = func() bool { return false }
+			m.rows[0].selected = true
+
+			next, _ := m.Update(enter())
+			m = next.(Model)
+			runningSub, ok := findLine(viewLines(m), "子进度:")
+			if !ok || !strings.Contains(runningSub, "alpha [更新]") {
+				t.Fatalf("运行中子进度应显示动作,实际 %q", runningSub)
+			}
+
+			next, _ = m.Update(upgradeMsg{name: "alpha", err: c.err})
+			m = next.(Model)
+			doneSub, ok := findLine(viewLines(m), "子进度:")
+			if !ok || !strings.HasPrefix(doneSub, c.want) {
+				t.Fatalf("停下后子进度应以 %q 开头,实际 %q", c.want, doneSub)
+			}
+		})
+	}
+}
+
 func TestStreamingPipelineDeliversAllLinesWithoutInput(t *testing.T) {
 	wantErr := errors.New("verify mismatch")
 	var gotIn io.Reader = bytes.NewBufferString("sentinel")
 
-	m := New(nil, agent.Opts{In: strings.NewReader("must-not-pass"), Out: io.Discard})
+	m := New(nil, agent.Opts{In: strings.NewReader("must-not-pass"), Out: io.Discard}, Banner("0.1.6"))
 	m.rows = []row{{name: "alpha", state: agent.StateUpgradable, selected: true}}
 	m.pending = 0
 	m.lookup = fakeLookup(agent.Agent{Name: "alpha"})
@@ -542,7 +619,7 @@ func TestInteractiveRouting(t *testing.T) {
 		var ranOut io.Writer
 		wantErr := errors.New("exec boom")
 
-		m := New(nil, agent.Opts{Out: io.Discard})
+		m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 		m.rows = []row{{name: "mcode", state: agent.StateUpgradable, selected: true}}
 		m.pending = 0
 		m.sudoNeedsPassword = func() bool { return false }
@@ -597,7 +674,7 @@ func TestInteractiveRouting(t *testing.T) {
 
 	t.Run("interactive false uses streaming path", func(t *testing.T) {
 		execCalled := false
-		m := New(nil, agent.Opts{In: strings.NewReader("nope"), Out: io.Discard})
+		m := New(nil, agent.Opts{In: strings.NewReader("nope"), Out: io.Discard}, Banner("0.1.6"))
 		m.rows = []row{{name: "codex", state: agent.StateUpgradable, selected: true}}
 		m.pending = 0
 		m.sudoNeedsPassword = func() bool { return false }
@@ -627,7 +704,7 @@ func TestInteractiveRouting(t *testing.T) {
 
 	t.Run("sudoNeedsPassword true forces tea.Exec when not dry run", func(t *testing.T) {
 		execCalled := false
-		m := New(nil, agent.Opts{Out: io.Discard})
+		m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 		m.rows = []row{{name: "claude", state: agent.StateUpgradable, selected: true}}
 		m.pending = 0
 		m.sudoNeedsPassword = func() bool { return true }
@@ -646,7 +723,7 @@ func TestInteractiveRouting(t *testing.T) {
 	t.Run("dry run never uses interactive even when Interactive and sudo are true", func(t *testing.T) {
 		execCalled := false
 		var gotIn io.Reader = strings.NewReader("sentinel")
-		m := New(nil, agent.Opts{DryRun: true, In: strings.NewReader("nope"), Out: io.Discard})
+		m := New(nil, agent.Opts{DryRun: true, In: strings.NewReader("nope"), Out: io.Discard}, Banner("0.1.6"))
 		m.rows = []row{{name: "mcode", state: agent.StateUpgradable, selected: true}}
 		m.pending = 0
 		m.sudoNeedsPassword = func() bool { return true }
@@ -681,7 +758,7 @@ func TestInteractiveRouting(t *testing.T) {
 	t.Run("re-evaluates sudo before each agent in queue", func(t *testing.T) {
 		sudo := true
 		execNames := []string{}
-		m := New(nil, agent.Opts{Out: io.Discard})
+		m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 		m.rows = []row{
 			{name: "alpha", state: agent.StateUpgradable, selected: true},
 			{name: "beta", state: agent.StateUpgradable, selected: true},
@@ -719,7 +796,7 @@ func TestInteractiveRouting(t *testing.T) {
 // An agent the current platform does not support has no install channel, so it
 // must not enter the upgrade queue.
 func TestUnsupportedRowCannotBeTicked(t *testing.T) {
-	m := New(nil, agent.Opts{Out: io.Discard})
+	m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 	m.rows = []row{
 		{name: "orca", state: agent.StateUnsupported},
 		{name: "alpha", state: agent.StateUpgradable},
@@ -746,7 +823,7 @@ func TestUnsupportedRowCannotBeTicked(t *testing.T) {
 
 // When the queue holds an unsupported entry, starting the upgrade skips it and says why.
 func TestStartSkipsUnsupportedEntries(t *testing.T) {
-	m := New(nil, agent.Opts{Out: io.Discard})
+	m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 	m.rows = []row{
 		{name: "orca", state: agent.StateUnsupported, selected: true},
 		{name: "alpha", state: agent.StateUpgradable, selected: true},
@@ -781,7 +858,7 @@ func TestStartSkipsUnsupportedEntries(t *testing.T) {
 
 // With only unsupported rows, a skipped row must not still look ticked.
 func TestStartClearsUnsupportedSelection(t *testing.T) {
-	m := New(nil, agent.Opts{Out: io.Discard})
+	m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 	m.rows = []row{
 		{name: "orca", state: agent.StateUnsupported, selected: true},
 	}
@@ -809,7 +886,7 @@ func TestManifestUnsupportedRowCannotBeTickedBeforeProbe(t *testing.T) {
 		t.Fatalf("解析清单失败: %v", err)
 	}
 	kimi := agent.Agent{Name: "kimi-desktop"}
-	m := New([]agent.Agent{kimi}, agent.Opts{Out: io.Discard, Manifest: mf})
+	m := New([]agent.Agent{kimi}, agent.Opts{Out: io.Discard, Manifest: mf}, Banner("0.1.6"))
 	m.sudoNeedsPassword = func() bool { return false }
 	m.lookup = fakeLookup(kimi)
 	m.runUpgrade = func(context.Context, agent.Agent, agent.Opts) error { return nil }
@@ -846,7 +923,7 @@ func TestManifestUnsupportedRowCannotBeTickedBeforeProbe(t *testing.T) {
 // When the latest version cannot be read, the status column says the latest
 // is unknown instead of only showing a failed query.
 func TestLatestUnknownRowShowsStatusAndCanBeTicked(t *testing.T) {
-	m := New(nil, agent.Opts{Out: io.Discard})
+	m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 	m.rows = []row{
 		{name: "chatgpt", state: agent.StateUnknown},
 		{name: "claude-desktop", state: agent.StateUnknown},
@@ -895,7 +972,7 @@ func TestLatestUnknownRowShowsStatusAndCanBeTicked(t *testing.T) {
 
 func TestQuitCancelsBlockedStreamWithoutDeadlock(t *testing.T) {
 	done := make(chan struct{})
-	m := New(nil, agent.Opts{Out: io.Discard})
+	m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 	m.rows = []row{{name: "alpha", state: agent.StateUpgradable, selected: true}}
 	m.pending = 0
 	m.sudoNeedsPassword = func() bool { return false }
@@ -934,7 +1011,7 @@ func TestResultLogHeightTruncation(t *testing.T) {
 	}
 
 	makeDoneModel := func(rowCount, width, height int, logs []string, okCount, failCount int) Model {
-		m := New(nil, agent.Opts{Out: io.Discard})
+		m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 		m.rows = makeRows(rowCount)
 		m.pending = 0
 		m.width = width
@@ -1272,7 +1349,7 @@ func TestResultLogHeightTruncation(t *testing.T) {
 	})
 
 	t.Run("running 9 agents with full curOut and 3 logs fits 24 lines", func(t *testing.T) {
-		m := New(nil, agent.Opts{Out: io.Discard})
+		m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 		m.rows = makeRows(9)
 		m.pending = 0
 		m.width = 80
@@ -1441,7 +1518,7 @@ func TestNarrowTerminalKeepsStatusColumn(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			m := New(nil, agent.Opts{Out: io.Discard})
+			m := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6"))
 			m.rows = []row{{
 				name:   "chatgpt",
 				cur:    curVersion,

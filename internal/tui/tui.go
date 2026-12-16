@@ -43,6 +43,12 @@ const (
 	minVersionColWidth = 8
 )
 
+// Banner is the first line upagt prints in every mode: the version and
+// what upagt does.
+func Banner(version string) string {
+	return fmt.Sprintf("upagt %s · 查看并升级本机的 AI Agent CLI 与官方桌面版", version)
+}
+
 type keyMap struct {
 	Up      key.Binding
 	Down    key.Binding
@@ -198,8 +204,10 @@ func (w *lineWriter) emit(raw string) {
 
 // Model is the interface state.
 type Model struct {
-	agents  []agent.Agent
-	opts    agent.Opts
+	agents []agent.Agent
+	opts   agent.Opts
+	// banner is the title line of the interface.
+	banner  string
 	rows    []row
 	cursor  int
 	pending int
@@ -227,8 +235,12 @@ type Model struct {
 	execFn            func(tea.ExecCommand, tea.ExecCallback) tea.Cmd
 }
 
-// New builds a model for the given agents.
-func New(agents []agent.Agent, opts agent.Opts) Model {
+// New builds a model for the given agents. The banner is the title line
+// of the interface.
+func New(agents []agent.Agent, opts agent.Opts, banner string) Model {
+	if banner == "" {
+		banner = "upagt"
+	}
 	rows := make([]row, 0, len(agents))
 	for _, a := range agents {
 		rows = append(rows, row{name: a.Name, desc: a.Desc, state: agent.StateUnknown})
@@ -236,6 +248,7 @@ func New(agents []agent.Agent, opts agent.Opts) Model {
 	return Model{
 		agents:            agents,
 		opts:              opts,
+		banner:            banner,
 		rows:              rows,
 		pending:           len(agents),
 		width:             defaultWidth,
@@ -471,7 +484,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			line = fmt.Sprintf("· %s [%s] 演练结束,未执行", msg.name, act)
 		}
 		if msg.err != nil {
-			line = fmt.Sprintf("✗ %s [%s] 失败: %s", msg.name, act, strings.TrimSpace(sanitizeLine(msg.err.Error())))
+			line = fmt.Sprintf("✗ %s [%s] 失败: %s", msg.name, resultTag(msg.err, act), strings.TrimSpace(sanitizeLine(msg.err.Error())))
 		}
 		m.log = append(m.log, line)
 		m.done++
@@ -598,6 +611,19 @@ func (m Model) actionFor(name string) agent.Action {
 		}
 	}
 	return agent.ActionUnknown
+}
+
+// resultTag is the tag of a failed row. An agent the session gate left
+// running is tagged with what the gate did instead of with the action that
+// never ran; it still counts as a failure, because ticking it is naming it.
+func resultTag(err error, act agent.Action) string {
+	switch {
+	case errors.Is(err, agent.ErrSkipped):
+		return "跳过"
+	case errors.Is(err, agent.ErrAborted):
+		return "中止"
+	}
+	return act.String()
 }
 
 func (m Model) resultMark(err error) string {
@@ -885,7 +911,7 @@ func (m Model) View() tea.View {
 	}
 
 	versionCols := m.versionCols()
-	add("upagt — 选择要升级的 agent")
+	add(m.banner)
 	add("")
 	add(fmt.Sprintf("      %s %s %s %s",
 		padCell("NAME", nameColWidth),
@@ -948,7 +974,11 @@ func (m Model) View() tea.View {
 		if !m.running {
 			prefix = m.resultMark(m.lastErr)
 		}
-		sub := fmt.Sprintf("子进度:%s %s [%s]", prefix, m.curName, m.curAction)
+		action := m.curAction.String()
+		if !m.running {
+			action = resultTag(m.lastErr, m.curAction)
+		}
+		sub := fmt.Sprintf("子进度:%s %s [%s]", prefix, m.curName, action)
 		if len(m.curOut) > 0 {
 			sub += " " + m.curOut[len(m.curOut)-1]
 		}

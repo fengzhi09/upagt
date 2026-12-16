@@ -56,9 +56,6 @@ var mcodeDesktopAgent = Agent{
 		return mcodeDesktopVersion(ctx, o)
 	},
 	Upgrade: func(ctx context.Context, o Opts) error {
-		if err := refuseIfRunning(mcodeDesktopRunningPattern(runtimeGOOS()), o); err != nil {
-			return err
-		}
 		if url, ok := manifestURL(o, "mcode-desktop"); ok {
 			return installAsset(ctx, o, url)
 		}
@@ -74,6 +71,11 @@ var mcodeDesktopAgent = Agent{
 	},
 	// The installer may need root, and sudo may ask for a password.
 	Interactive: func(ctx context.Context, o Opts) bool {
-		return !o.DryRun && SudoNeedsPassword()
+		return desktopNeedsTerminal(o)
+	},
+	Session: Session{
+		Kind:     SessionNone,
+		Patterns: runningPatterns(mcodeDesktopRunningPattern(runtimeGOOS())),
+		Why:      whyNone,
 	},
 }

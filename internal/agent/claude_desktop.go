@@ -51,9 +51,6 @@ var claudeDesktopAgent = Agent{
 		return v, err
 	},
 	Upgrade: func(ctx context.Context, o Opts) error {
-		if err := refuseIfRunning(claudeDesktopRunningPattern(runtimeGOOS()), o); err != nil {
-			return err
-		}
 		if url, ok := manifestURL(o, "claude-desktop"); ok {
 			return installURL(ctx, o, url, claudeDesktopKind(runtimeGOOS()))
 		}
@@ -76,21 +73,27 @@ var claudeDesktopAgent = Agent{
 	},
 	// Installing the deb needs root, and sudo may ask for a password.
 	Interactive: func(ctx context.Context, o Opts) bool {
-		return !o.DryRun && SudoNeedsPassword()
+		return desktopNeedsTerminal(o)
+	},
+	Session: Session{
+		Kind:     SessionNone,
+		Patterns: claudeDesktopRunningPatterns(runtimeGOOS()),
+		Why:      whyNone,
 	},
 }
 
-// claudeDesktopRunningPattern returns the pattern that matches the running
-// Claude Desktop app on the platform, or an empty string when the platform
-// has none.
-func claudeDesktopRunningPattern(goos string) string {
+// claudeDesktopRunningPatterns returns the patterns that match the running
+// Claude Desktop app on the platform, empty when the platform has none. On
+// Linux the Electron helpers are left out: they are children of the main
+// process and go away with it.
+func claudeDesktopRunningPatterns(goos string) []string {
 	switch goos {
 	case "linux":
-		return "claude-desktop"
+		return []string{"/usr/lib/claude-desktop/claude-desktop", excludePrefix + "--type="}
 	case "darwin":
-		return "/Applications/Claude.app"
+		return []string{"/Applications/Claude.app"}
 	}
-	return ""
+	return nil
 }
 
 // claudeDesktopKind returns the package kind of the platform channel: a deb on

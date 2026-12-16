@@ -54,15 +54,19 @@ func checkDownloadKind(kind, servedName, finalURL string) error {
 	return fmt.Errorf("下载到的文件不是 %s 格式", kind)
 }
 
-// refuseIfRunning stops an install while the app still runs, because
-// replacing the files of a running app leaves it half updated. An empty
-// pattern means the platform has no such app. A dry run replaces nothing, so
-// it never refuses.
-func refuseIfRunning(pattern string, o Opts) error {
-	if o.DryRun || pattern == "" || !processRunningFn(pattern) {
+// desktopNeedsTerminal reports whether installing a desktop app needs the
+// terminal: installing the deb needs root, and sudo may ask for a password.
+func desktopNeedsTerminal(o Opts) bool {
+	return !o.DryRun && SudoNeedsPassword()
+}
+
+// runningPatterns turns the one pattern a platform has for a desktop app
+// into a pattern list, so a platform without the app has nothing to look for.
+func runningPatterns(pattern string) []string {
+	if pattern == "" {
 		return nil
 	}
-	return fmt.Errorf("%s 正在运行,请先退出该应用再安装", pattern)
+	return []string{pattern}
 }
 
 // installMsix downloads an MSIX package and registers it with the Windows

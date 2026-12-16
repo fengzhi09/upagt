@@ -75,6 +75,11 @@ var zcodeAgent = Agent{
 		v, _, err := zcodeRelease(ctx)
 		return v, err
 	},
+	Session: Session{
+		Kind:     SessionResumeOnly,
+		Patterns: []string{"/opt/ZCode/zcode", `(^|/)zcode-cli( |$)`, excludePrefix + "--type="},
+		Why:      whyResumeOnly,
+	},
 	Upgrade: func(ctx context.Context, o Opts) error {
 		url, ok := manifestURL(o, "zcode")
 		if !ok {

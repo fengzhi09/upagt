@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"fmt"
 	"runtime"
 )
 
@@ -17,6 +16,11 @@ var mcodeAgent = Agent{
 		return npmLatest(ctx, "@minimax-ai/code")
 	},
 	Interactive: func(ctx context.Context, o Opts) bool { return !o.DryRun && have("mcode") },
+	Session: Session{
+		Kind:     SessionResumeOnly,
+		Patterns: []string{`^minimax-code( |$)`},
+		Why:      whyResumeOnly,
+	},
 	Upgrade: func(ctx context.Context, o Opts) error {
 		if !have("mcode") {
 			if runtime.GOOS == "windows" {
@@ -24,7 +28,6 @@ var mcodeAgent = Agent{
 			}
 			return runShell(ctx, o, "curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash")
 		}
-		fmt.Fprintln(o.Out, "提示:更新会替换正在运行的 mcode 运行时。")
 		return run(ctx, o, "mcode", "update")
 	},
 }

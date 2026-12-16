@@ -102,6 +102,9 @@ type Agent struct {
 	Compare func(cur, latest string) State
 	// Interactive reports whether upgrading this agent may prompt on the terminal.
 	Interactive func(ctx context.Context, o Opts) bool
+	// Session says what upagt can do about the sessions of the running
+	// agent. The zero value never stops an upgrade.
+	Session Session
 }
 
 // All is the registry, ordered by name.
@@ -144,12 +147,25 @@ func (a Agent) Supported(o Opts) bool {
 	return ok
 }
 
-// UpgradeChecked runs the upgrade unless the manifest rules the platform out.
+// UpgradeChecked runs the upgrade unless the manifest rules the platform out
+// or the session gate stops it because the agent is running. What the gate
+// closed is to be resumed by hand, so the gate's resume commands are printed
+// once the upgrade went through.
 func (a Agent) UpgradeChecked(ctx context.Context, o Opts) error {
 	if !a.Supported(o) {
 		return fmt.Errorf("%s 不支持当前平台 %s", a.Name, Platform())
 	}
-	return a.Upgrade(ctx, o)
+	resume, err := prepareUpgrade(ctx, a, o)
+	if err != nil {
+		return err
+	}
+	if err := a.Upgrade(ctx, o); err != nil {
+		return err
+	}
+	for _, line := range resume {
+		fmt.Fprintln(outWriter(o), line)
+	}
+	return nil
 }
 
 // UpgradeVerified runs UpgradeChecked and, unless DryRun is set, re-probes the

@@ -412,7 +412,7 @@ codex 与 chatgpt 靠扫 `/proc/<pid>/fd` 定位 thread。darwin 与其它平台
 | claude | Intervene | `(^\|/)(claude\|claude\.exe)( \|$)` 与 `@anthropic-ai/claude-code/` | `claude --resume <id> "<提示词>"`(经 `script` 伪终端);只有 `background` 且 `working` 才发,其它情况中止 | `claude --resume <id>` |
 | chatgpt | Intervene | `/usr/lib/chatgpt/ChatGPT` 主进程(排除 `--type=`)与 `/usr/lib/chatgpt/resources/codex` | `codex queue --thread <uuid> --message "<提示词>"` | `codex resume <uuid>` |
 | codex | Intervene | `(^\|/)codex( \|$)`,排除 `^/usr/lib/chatgpt/` 与 `^/Applications/ChatGPT\.app/` | 同上 | 同上 |
-| orca | Intervene | `/opt/Orca/orca-ide` 与 `orca-agents` | chat:`orca-ide agent send <id> "<提示词>" --json`(要 `receipt.requestId`);终端:`orca-ide terminal send --terminal <handle> --text "<提示词>" --enter --json`(要 `send.accepted`) | 无,打印 `ResumeNote` |
+| orca | Intervene | `/opt/Orca/orca-ide` 与 `orca-agents` | chat:`orca-ide agent send <id> "<提示词>" --json`(要 `receipt.requestId`);终端:`orca-ide orchestration send --to <handle> --subject "<提示词>" --body "<提示词>" --type question --json`(要 `messageId` 或 `messageIds`) | 无,打印 `ResumeNote` |
 | dsh | ResumeOnly | `@deepseek-ai/dsh/lib/bin\.js` | 无 | 无(跳过升级,不丢会话) |
 | kimi | ResumeOnly | `kimi-code/dist/main\.mjs` | 无 | 无(跳过升级,不丢会话) |
 | mcode | ResumeOnly | `^minimax-code( \|$)` | 无 | 无(跳过升级,不丢会话) |
@@ -439,8 +439,8 @@ codex 与 chatgpt 共用同一套会话定位:
 
 orca:
 
-- `List`:`orca-ide agent list --json`;`truncated` 为真直接报错(看不全就不能保证都通知到)。chat 取 `orcaSessionId`;终端 agent 用 `orca-ide terminal list --json` 按 `paneKey` 找 `connected` 的句柄,找不到就跳过这个会话。只有 `state == done` 的会话置 `quiet`。
-- `Intervene`:chat 用 `orca-ide agent send <id> "<提示词>"`;终端用 `orca-ide terminal send --terminal <handle> --text "<提示词>" --enter`。
+- `List`:`orca-ide agent list --json`;`truncated` 为真直接报错(看不全就不能保证都通知到)。chat 取 `orcaSessionId`;终端 agent 用 `orca-ide terminal list --json` 按 `paneKey` 找 `connected` 的句柄,找不到就跳过这个会话;`paneKey` 按最后一个冒号切成 `<tabId>:<leafId>`。只有 `state == done` 的会话置 `quiet`。
+- `Intervene`:`blocked` 与 `waiting` 的会话直接返回错误(需要人介入,发提示可能变成对它的提问或权限确认的回答)。chat 用 `orca-ide agent send <id> "<提示词>" --json`,要 `receipt.requestId`;终端用 `orca-ide orchestration send --to <handle> --subject "<提示词>" --body "<提示词>" --type question --json`,要 `messageId` 或 `messageIds`。类型用 `question`:官方说明 `Status never wakes`,要让 agent 行动得用 question 或 handoff,而 handoff 语义是接手工作,可能让它另起工作。官方说明不许往 agent 的输入里打字,所以不用 `terminal send`。不传 `--from`:upagt 不是 Orca 终端,没有诚实的发送方句柄。
 - `Idle`:`quiet` 的会话直接算空闲;chat 用 `orca-ide agent wait <request-id> --timeout <秒> --json`(退出码 0 空闲、2 仍在跑、其它报错);终端用 `orca-ide terminal wait --terminal <handle> --for tui-idle --timeout-ms <毫秒> --json`(看 `wait.satisfied`)。
 - `Resume`:空字符串,`ResumeNote` 写明 Orca 没有按会话 id 恢复的 CLI 命令,在面板 Agent Session History 里 Resume。
 

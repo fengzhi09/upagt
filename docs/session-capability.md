@@ -26,7 +26,7 @@
 | kimi-desktop | 桌面版 | 实例 JSON `product=="kimi-code-desktop"` + pid 存活（进程名未验证） | 与 CLI 共享 `~/.kimi-code/sessions/` | 桌面实例本地 REST（同 KAP，需 token，未验证）；无 ACP | CLI 侧 `kimi --session <id>`；`kimi app` 只开新会话 | 只能提示跳过 |
 | mcode | CLI | `pgrep -f '^minimax-code( \|$)'`；辅助 `~/.minimax-code/.mcode-active/<pid>.json`（仅 pid） | `~/.minimax/sessions/mvs_<id>/`、`~/.minimax/v2/sqlite/runtime-state.sqlite`（local_runtime_sessions / _session_locks）；进程→会话靠 fd 里 `observability/logs/sessions/mvs_<id>/`（可一对多） | 无（`mcode exec --session <id>` 另起 runtime，占用时 `SESSION_BUSY / other-runtime`；ACP 只管本进程会话） | `mcode --session <id>`、`-c/--continue`、`mcode exec --session <id>`、兼容 `--resume <id>`、ACP `session/load\|resume` | 只能恢复 |
 | mcode-desktop | 桌面版 | 进程名未验证（macOS `MiniMax Code`、Windows `MiniMax Code.exe` 为推断） | 与 CLI 共享 data dir 时同构（桌面 data dir 未验证） | 无（`mcode app [path]` 只开新任务；Remote Control/IM 需配对） | 无按 id 在桌面恢复的 CLI；CLI 侧可恢复同一 `mvs_` 会话 | 只能提示跳过 |
-| orca | CLI（实为 Orca IDE） | upagt 现有 `processRunningFn("/opt/Orca/orca-ide")`；另有 `orca-agents` 守护 | `orca-ide agent list`（含 Orca session ID）、`agent show`、`agent read`、`terminal list`、`search <query> --json` | `orca-ide agent send <orca_session_id> <text> [--now]`（chat agent，`--now` steer 运行中 turn）；终端 agent 用 `orchestration send` 或 `terminal send`；`agent wait`、`terminal wait` | 无按 id 恢复的 CLI 命令（面板 Agent Session History 的 Resume 调各 agent 自己的 resume 命令） | 可干预；恢复无 CLI 入口 |
+| orca | CLI（实为 Orca IDE） | upagt 现有 `processRunningFn("/opt/Orca/orca-ide")`；另有 `orca-agents` 守护 | `orca-ide agent list`（含 Orca session ID）、`agent show`、`agent read`、`terminal list`、`search <query> --json` | `orca-ide agent send <orca_session_id> <text> [--now]`（chat agent，`--now` steer 运行中 turn）；终端 agent 用 `orchestration send`（`terminal send` 的帮助写明不要往 agent 输入里打字）；`agent wait`、`terminal wait` | 无按 id 恢复的 CLI 命令（面板 Agent Session History 的 Resume 调各 agent 自己的 resume 命令） | 可干预；恢复无 CLI 入口 |
 | pi | CLI | `pgrep -af 'earendil-works/pi-coding-agent\|\.pi/agent/(bin/pi\|install/releases/.*/node_modules/\.bin/pi)'`；无锁无注册表 | `~/.pi/agent/sessions/--<path>--/<timestamp>_<id>.jsonl`（首行 SessionHeader）；进程→会话只能启发式 | 无（无 daemon/socket/HTTP/ACP；`pi --mode rpc` 只控自己启动的子进程） | `pi --continue`、`--resume`、`--session <path\|id>`、`--session-id <id>`、`--fork`、RPC `switch_session` | 只能恢复 |
 | zcode | CLI（实为 ZCode 桌面版） | 桌面 `/opt/ZCode/zcode`（Electron）；CLI 进程名 `zcode-cli`（node）；upagt 现有条目无运行检测 | CLI：`~/.zcode/cli/db/db.sqlite`（只读）+ `~/.zcode/cli/rollout/model-io-sess_*.jsonl`；桌面：`~/.zcode/v2/tasks-index.sqlite`（schema 未查）；app-server `session/list` | 另起 `node /opt/ZCode/resources/glm/zcode.cjs app-server`（stdio 行 JSON）：`session/create\|resume\|send\|read\|messages\|list\|stop\|close`；运行中 CLI 的 `/tmp/zcode-official-*/endpoint.sock` 是带 token 校验的 HTTP 代理（403），不可用；对活跃会话是否可 resume/send 未验证 | app-server `session/resume`；headless `zcode --prompt ... --resume <sessionId>`、`--continue` | 只能恢复 |
 
@@ -92,7 +92,7 @@
 - upagt 归为 CLI，实际是桌面 IDE；`/usr/bin/orca` 是 GNOME 屏幕阅读器（包 `orca`），与本条目无关。upagt 用包名 `orca-ide` 取版本，用 `/opt/Orca/orca-ide` 判运行，不受同名干扰。
 - `~/.local/bin/orca-ide` 是真正的 CLI 入口（`orca-ide --help` 列出 440 条命令，`orca-ide agent-context --json` 给机器可读 schema）。
 - 查会话：`agent list`（open agents/chats/terminals + Orca session ID）、`agent show`、`agent read`、`terminal list`、`search <query> [--json] [--index-status]`、`status`。
-- 干预：`agent send <orca_session_id> <text> [--now]`（chat agent；忙时排队，`--now` steer 当前 turn；`--retry-request <id>` 只重放不重发），`agent wait <request-id>`；终端 agent 拒收，改用 `orchestration send`（终端句柄由 `agent show` 列出）或 `terminal send`；另有 `terminal read`、`terminal wait`、`terminal close`。
+- 干预：`agent send <orca_session_id> <text> [--now]`（chat agent；忙时排队，`--now` steer 当前 turn；`--retry-request <id>` 只重放不重发），`agent wait <request-id>`；终端 agent 拒收，改用 `orchestration send`（终端句柄由 `agent show` 列出）；`terminal send` 的帮助写明「never type into its input」，upagt 不用它；另有 `terminal read`、`terminal wait`、`terminal close`。
 - 恢复：CLI 没有按 id 恢复会话的命令。`orca-ide agent-context --json` 的 440 条命令里与 resume 相关的只有 `serve restore resume`（恢复 Orca 服务，不是会话），没有 `agent resume`；`agent launch` 只开新会话。面板 Agent Session History 的 Resume 是在新终端跑各 agent 自己的 resume 命令。
 - 本机状态：`orca-ide`（pid 3208711）与 `orca-agents` 守护（pid 1592226）在跑；`~/.config/orca/agent-session-recovery.json` 为 `{"version":2,"entries":[]}`；`acp-listing-sessions` 下 aug/copilot/dsh/kimi/omp 五个子目录均为空。
 - 证据：`orca-ide --help`、`orca-ide agent send --help`、`orca-ide search --help`、https://www.onorca.dev/docs/agents/session-history 。
@@ -119,7 +119,7 @@
 2. codex 与 chatgpt：`codex queue` 的端到端投递（是否被运行中的 TUI 或桌面会话消费，是否需要 daemon 或 `--resume`）。
 3. claude：`claude --resume <id> "prompt"` 对 background 会话的实际投递（需要真实 TTY）。
 4. kimi：持锁会话的 ACP 与 REST 行为；桌面端实例 token 的获取方式。
-5. orca：`orchestration send` 与 `terminal send` 对运行中终端 agent 的实测；面板 Resume 是否有 CLI 等价物。
+5. orca：`orchestration send`（`--type question`）对运行中终端 agent 的实测，以及不带 `--from` 时能否发出；面板 Resume 是否有 CLI 等价物。
 6. dsh、pi、mcode：进程→会话 id 映射在有运行进程时的实测（当前无运行进程）。
 7. kimi-desktop、mcode-desktop：桌面进程名与桌面 data dir 路径（本机装不了）。
 

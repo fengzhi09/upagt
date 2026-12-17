@@ -40,8 +40,9 @@ type SessionInfo struct {
 	// other. A session that cannot take the prompt is an Intervene error, not
 	// quiet.
 	quiet bool
-	// kind and state are what claude reported for the session; they decide
-	// whether it can be sent a prompt at all.
+	// kind and state are what the agent's listing reported for the session
+	// (claude fills both, orca fills state); they decide whether it can be
+	// sent a prompt at all.
 	kind, state string
 }
 

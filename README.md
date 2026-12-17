@@ -133,8 +133,10 @@ pi 的 `sudo` 规则与其它 npm 类 agent 不同:其它 agent 一律带 `sudo`
 | 条目 | 查会话 | 发提示 | 判断收尾 | 恢复 |
 |---|---|---|---|---|
 | codex、chatgpt | 扫进程打开的文件,找 `~/.codex/thread-writer-locks/<uuid>.lock` 与 `~/.codex/sessions/**/rollout-*-<uuid>.jsonl` | `codex queue --thread <uuid> --message <提示词>` | 判断不了,固定等 10 秒 | `codex resume <uuid>` |
-| orca | `orca-ide agent list --json`;终端 agent 再用 `orca-ide terminal list --json` 找句柄 | chat:`orca-ide agent send <id> <提示词> --json`;终端:`orca-ide terminal send --terminal <handle> --text <提示词> --enter --json` | chat:`orca-ide agent wait <request-id>`;终端:`orca-ide terminal wait --terminal <handle> --for tui-idle` | 没有 CLI 入口,打印说明:在面板 Agent Session History 里 Resume |
+| orca | `orca-ide agent list --json`;终端 agent 再用 `orca-ide terminal list --json` 找句柄 | chat:`orca-ide agent send <id> <提示词> --json`(要 `receipt.requestId`);终端:`orca-ide orchestration send --to <handle> --subject <提示词> --body <提示词> --type question --json`(要 `messageId` 或 `messageIds`) | chat:`orca-ide agent wait <request-id>`;终端:`orca-ide terminal wait --terminal <handle> --for tui-idle` | 没有 CLI 入口,打印说明:在面板 Agent Session History 里 Resume |
 | claude | `claude agents --json` | 用 `script` 分配伪终端跑 `claude --resume <sessionId> "<提示词>"`,读到 `Sent your prompt to the background session` 才算成功 | 轮询 `claude agents --json`,会话不在列表里或状态不是 `working` 即收尾 | `claude --resume <sessionId>` |
+
+orca 的 `blocked` 与 `waiting` 会话(官方说明这两种状态都需要人介入)一律不发提示,直接中止这一条:此时发提示可能变成对它的提问或权限确认的回答。终端 agent 走 `orchestration send`,官方说明不许往 agent 的输入里打字,所以 upagt 不用 `terminal send`。
 
 claude 只在会话是 `background` 且状态是 `working` 时才发提示;交互会话与其它状态(例如等用户回答的 `blocked`)一律算发不出去,中止这一条,不终止进程。
 
@@ -173,7 +175,7 @@ Linux 上三个条目走官方 apt 源:
 
 ## 支持矩阵
 
-当前发布版本 v0.1.7,六个平台各有一个静态编译产物。平台矩阵的唯一权威来源是仓库里的 `agents.json`,下表是它的当前内容。✓ 表示清单声明支持,upagt 会查询并升级;— 表示声明不支持,`status` 与交互界面显示"不支持",不联网也不升级,`upagt all` 跳过且不计入失败,显式点名才报错退出 1。
+当前发布版本 v0.1.8,六个平台各有一个静态编译产物。平台矩阵的唯一权威来源是仓库里的 `agents.json`,下表是它的当前内容。✓ 表示清单声明支持,upagt 会查询并升级;— 表示声明不支持,`status` 与交互界面显示"不支持",不联网也不升级,`upagt all` 跳过且不计入失败,显式点名才报错退出 1。
 
 upagt 总是安装各渠道的最新版本,没有版本可选。要固定版本或换下载地址,用 `--manifest` 里的 `version` 与 `url`。收窄支持范围不需要改代码,改 `agents.json` 即可。
 
@@ -291,7 +293,7 @@ scripts/release.sh v0.1.0
 - claude.ai 的 macOS 与 Windows redirect 地址从本机返回 403,这条链路无法在本机验证;错误信息里写了官方下载页 `https://claude.ai/download`。
 - 写 apt 源与 keyring、gpg 指纹校验、真实 pool deb 的下载与 SHA256 校验:本机只跑过 `--dry-run` 与单元测试,没有用 sudo 写 `/etc/apt`。
 - kimi-desktop 与 mcode-desktop 在本机 linux/arm64 属于"不支持",它们的安装路径只经过单元测试。
-- 向真实会话投递收尾提示:`codex queue`、`orca-ide agent send`、`orca-ide terminal send`、`claude --resume` 都没有实测,只经过假接缝的单元测试。
+- 向真实会话投递收尾提示:`codex queue`、`orca-ide agent send`、`orca-ide orchestration send`、`claude --resume` 都没有实测,只经过假接缝的单元测试。
 - 真实模式下跑 claude、chatgpt、codex、orca 这四个条目:本机有别的项目在跑 codex 与 claude 会话,ChatGPT 桌面版也在运行,所以没有跑。
 - macOS 的 BSD `script` 语法:只有单元测试覆盖,本机没有 macOS。
 
@@ -322,6 +324,9 @@ scripts/release.sh v0.1.0
 - claude 只要有会话不是 `background` 或状态不是 `working`,整条就中止而不升级,所以本机有 claude 会话时 `upagt claude` 多数会中止。
 - codex 与 chatgpt 对没有进行中的回合的 thread 也会排队发提示,可能起一个新回合;这条没有实测。
 - orca 的终端 agent 靠 `paneKey` 找终端句柄,终端已断开或找不到时这个会话被跳过,不中止。
+- orca 的 `blocked` 与 `waiting` 会话一律中止,不升级。
+- orca 终端 agent 的消息用 `--type question`(官方说明写「Status never wakes」,要让 agent 行动得用 question 或 handoff)。这条消息能不能让一个正在工作的终端 agent 结束回合没有实测;收尾超时就中止。
+- orca 终端 agent 的消息要求 upagt 能确定发送方终端:官方实现依次试注入的 agent 身份、`ORCA_TERMINAL_HANDLE`、按 cwd 推断唯一活跃终端,都不成立时报 `no_active_sender_terminal`,发送失败,闸门中止、不终止进程。upagt 不伪造发送方句柄,所以从普通 shell 启动、且按 cwd 推断不出唯一活跃终端时,只要 Orca 里有终端 agent,`upagt orca` 就会中止。
 - macOS 装 dmg 用 `hdiutil attach -nobrowse -quiet`,输出为空时会报"hdiutil 没有返回挂载点";本机没有 macOS,这条没验证过。
 - 非交互 `status` 的表头按 rune 计数补空格,中文表头比数据行宽,第二与第三列的表头比数据靠右 4 列与 8 列;交互界面按显示宽度对齐,不受影响。
 - 下载用的是没有超时的 `http.Client`(`downloadAs`),服务器挂住时 upagt 会一直等;只有读索引与清单的 `fetch` 带 60 秒超时。

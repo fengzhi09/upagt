@@ -18,6 +18,10 @@ const (
 	orcaChatID = "orca_session_id:"
 	// orcaDone is the state of an agent whose turn has ended.
 	orcaDone = "done"
+	// orcaBlocked and orcaWaiting mark an agent that is waiting for a person:
+	// a prompt sent then could answer its pending permission or question.
+	orcaBlocked = "blocked"
+	orcaWaiting = "waiting"
 	// orcaResumeHint says where an Orca session is brought back: Orca has
 	// no command for it.
 	orcaResumeHint = "Orca 没有按会话 id 恢复的 CLI 命令,请在面板 Agent Session History 里 Resume"
@@ -161,6 +165,7 @@ func orcaList(ctx context.Context) ([]SessionInfo, error) {
 				ID:    orcaChatID + a.OrcaSessionID,
 				Label: a.label(),
 				quiet: a.State == orcaDone,
+				state: a.State,
 			})
 			continue
 		}
@@ -182,6 +187,7 @@ func orcaList(ctx context.Context) ([]SessionInfo, error) {
 			ID:    handle,
 			Label: a.label(),
 			quiet: a.State == orcaDone,
+			state: a.State,
 		})
 	}
 	return sessions, nil
@@ -189,10 +195,13 @@ func orcaList(ctx context.Context) ([]SessionInfo, error) {
 
 // terminalHandle is the handle of the live terminal a pane key names.
 func terminalHandle(paneKey string, terminals []orcaTerminal) (string, bool) {
-	tab, leaf, ok := strings.Cut(paneKey, ":")
-	if !ok {
+	// Pane keys join tab and leaf with a colon, and a tab id may hold colons
+	// of its own, so the leaf is what follows the last one.
+	i := strings.LastIndex(paneKey, ":")
+	if i < 0 {
 		return "", false
 	}
+	tab, leaf := paneKey[:i], paneKey[i+1:]
 	for _, t := range terminals {
 		if t.Handle != "" && t.TabID == tab && t.LeafID == leaf && t.Connected {
 			return t.Handle, true
@@ -201,13 +210,18 @@ func terminalHandle(paneKey string, terminals []orcaTerminal) (string, bool) {
 	return "", false
 }
 
-// orcaIntervene tells a session. A chat takes a message; a terminal agent is
-// typed its prompt, the way its user would enter it.
+// orcaIntervene tells a session. A chat takes a message; a terminal agent
+// takes orchestration mail, because typing into its terminal could be read
+// as the answer to a prompt it is showing. An agent waiting for a person is
+// left alone: a message could answer the very question it is asking.
 func orcaIntervene(ctx context.Context, s SessionInfo, prompt string) error {
+	if s.state == orcaBlocked || s.state == orcaWaiting {
+		return fmt.Errorf("会话 %s 的状态是 %q,正在等待人工处理,不发送收尾提示", sessionName(s), s.state)
+	}
 	if strings.HasPrefix(s.ID, orcaChatID) {
 		return orcaSend(ctx, s.ID, prompt)
 	}
-	return orcaType(ctx, s.ID, prompt)
+	return orcaOrchestrationSend(ctx, s.ID, prompt)
 }
 
 // orcaRequests remembers, per chat, the request ID orca-ide gave the prompt
@@ -236,18 +250,20 @@ func orcaSend(ctx context.Context, id, prompt string) error {
 	return nil
 }
 
-// orcaType enters the prompt into the terminal of a terminal agent.
-func orcaType(ctx context.Context, handle, prompt string) error {
-	var typed struct {
-		Send struct {
-			Accepted bool `json:"accepted"`
-		} `json:"send"`
+// orcaOrchestrationSend messages a terminal agent by its terminal handle.
+// The subject and body both carry the prompt, so whichever one the agent
+// reads it gets the whole sentence. The type is question because the default
+// status does not wake the agent; only a question or handoff makes it act.
+func orcaOrchestrationSend(ctx context.Context, handle, prompt string) error {
+	var sent struct {
+		MessageID  string   `json:"messageId"`
+		MessageIDs []string `json:"messageIds"`
 	}
-	if err := orcaCall(ctx, &typed, "terminal", "send", "--terminal", handle, "--text", prompt, "--enter", "--json"); err != nil {
+	if err := orcaCall(ctx, &sent, "orchestration", "send", "--to", handle, "--subject", prompt, "--body", prompt, "--type", "question", "--json"); err != nil {
 		return err
 	}
-	if !typed.Send.Accepted {
-		return errors.New("orca-ide 没有接受这段输入")
+	if sent.MessageID == "" && len(sent.MessageIDs) == 0 {
+		return errors.New("orca-ide 没有确认消息已发送")
 	}
 	return nil
 }

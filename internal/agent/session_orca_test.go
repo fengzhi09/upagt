@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -47,10 +48,10 @@ func TestOrcaListChatsAndTerminals(t *testing.T) {
 		t.Fatalf("查会话失败: %v", err)
 	}
 	want := []SessionInfo{
-		{ID: orcaChatID + "chat-1", Label: "claude · /w · fix", quiet: false},
-		{ID: orcaChatID + "chat-2", Label: "codex · /w2", quiet: true},
-		{ID: "term-1", Label: "codex", quiet: false},
-		{ID: "term-2", Label: "claude", quiet: true},
+		{ID: orcaChatID + "chat-1", Label: "claude · /w · fix", quiet: false, state: "working"},
+		{ID: orcaChatID + "chat-2", Label: "codex · /w2", quiet: true, state: "done"},
+		{ID: "term-1", Label: "codex", quiet: false, state: "working"},
+		{ID: "term-2", Label: "claude", quiet: true, state: "done"},
 	}
 	if !slices.Equal(sessions, want) {
 		t.Errorf("会话 = %v,应为 %v", sessions, want)
@@ -135,12 +136,12 @@ func TestOrcaInterveneChatRejectsMissingReceipt(t *testing.T) {
 	}
 }
 
-func TestOrcaInterveneTerminalUsesTerminalSend(t *testing.T) {
+func TestOrcaInterveneTerminalUsesOrchestrationSend(t *testing.T) {
 	var gotName string
 	var gotArgs []string
 	stubSessionCommand(t, func(_ context.Context, name string, args ...string) (cmdResult, error) {
 		gotName, gotArgs = name, append([]string(nil), args...)
-		return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"send":{"accepted":true}}}`}, nil
+		return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"messageId":"msg-1"}}`}, nil
 	})
 	if err := orcaAgent.Session.Intervene(context.Background(), SessionInfo{ID: "term-1"}, intervenePrompt); err != nil {
 		t.Fatalf("干预失败: %v", err)
@@ -148,19 +149,202 @@ func TestOrcaInterveneTerminalUsesTerminalSend(t *testing.T) {
 	if gotName != orcaCLI {
 		t.Errorf("命令 = %q,应为 %q", gotName, orcaCLI)
 	}
-	wantArgs := []string{"terminal", "send", "--terminal", "term-1", "--text", intervenePrompt, "--enter", "--json"}
+	wantArgs := []string{"orchestration", "send", "--to", "term-1", "--subject", intervenePrompt, "--body", intervenePrompt, "--type", "question", "--json"}
 	if !slices.Equal(gotArgs, wantArgs) {
 		t.Errorf("参数 = %q,应为 %q", gotArgs, wantArgs)
 	}
 }
 
-func TestOrcaInterveneTerminalRejectsUnacceptedInput(t *testing.T) {
-	stubSessionCommand(t, func(context.Context, string, ...string) (cmdResult, error) {
-		return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"send":{"accepted":false}}}`}, nil
+func TestOrcaOrchestrationSendTypeQuestionPosition(t *testing.T) {
+	var gotArgs []string
+	stubSessionCommand(t, func(_ context.Context, _ string, args ...string) (cmdResult, error) {
+		gotArgs = append([]string(nil), args...)
+		return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"messageId":"msg-1"}}`}, nil
 	})
-	err := orcaAgent.Session.Intervene(context.Background(), SessionInfo{ID: "term-1"}, intervenePrompt)
-	if err == nil || !strings.Contains(err.Error(), "没有接受") {
-		t.Fatalf("发送被拒时应报错,得到 %v", err)
+	if err := orcaOrchestrationSend(context.Background(), "term-1", intervenePrompt); err != nil {
+		t.Fatalf("发送失败: %v", err)
+	}
+	body, typ, jsonFlag := -1, -1, -1
+	for i := 0; i < len(gotArgs)-1; i++ {
+		switch gotArgs[i] {
+		case "--body":
+			body = i
+		case "--type":
+			typ = i
+		}
+	}
+	for i, a := range gotArgs {
+		if a == "--json" {
+			jsonFlag = i
+		}
+	}
+	if typ < 0 || gotArgs[typ+1] != "question" {
+		t.Fatalf("参数 %q 缺少 --type question", gotArgs)
+	}
+	if !(body >= 0 && body < typ && typ+1 < jsonFlag) {
+		t.Errorf("--type question 应位于 --body 之后、--json 之前,参数 = %q", gotArgs)
+	}
+}
+
+func TestOrcaInterveneTerminalRejectsFailedSend(t *testing.T) {
+	cases := []struct {
+		name string
+		res  cmdResult
+		err  error
+		want string
+	}{
+		{"non-zero exit", cmdResult{Code: 1, Stderr: "no_active_sender_terminal: Could not determine the calling terminal"}, errors.New("exit status 1"), "no_active_sender_terminal"},
+		{"refused with error JSON", cmdResult{Code: 1, Stdout: `{"ok":false,"error":{"code":"invalid_argument","message":"recipient refused"}}`}, errors.New("exit status 1"), "recipient refused"},
+		{"error JSON with zero exit", cmdResult{Code: 0, Stdout: `{"ok":false,"error":{"code":"refused","message":"message refused"}}`}, nil, "message refused"},
+		{"output is not JSON", cmdResult{Code: 0, Stdout: "not json"}, nil, "不是 JSON"},
+		{"missing message id", cmdResult{Code: 0, Stdout: `{"ok":true,"result":{}}`}, nil, "没有确认"},
+		{"missing result", cmdResult{Code: 0, Stdout: `{"ok":true}`}, nil, "没有确认"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			stubSessionCommand(t, func(context.Context, string, ...string) (cmdResult, error) {
+				return c.res, c.err
+			})
+			err := orcaAgent.Session.Intervene(context.Background(), SessionInfo{ID: "term-1"}, intervenePrompt)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("失败路径应报错且包含 %q,得到 %v", c.want, err)
+			}
+		})
+	}
+}
+
+func TestOrcaInterveneRejectsSessionsWaitingForPerson(t *testing.T) {
+	cases := []struct {
+		name  string
+		id    string
+		state string
+	}{
+		{"chat blocked", orcaChatID + "chat-1", orcaBlocked},
+		{"chat waiting", orcaChatID + "chat-1", orcaWaiting},
+		{"terminal blocked", "term-1", orcaBlocked},
+		{"terminal waiting", "term-1", orcaWaiting},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ran := false
+			stubSessionCommand(t, func(context.Context, string, ...string) (cmdResult, error) {
+				ran = true
+				return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"messageId":"msg-1"}}`}, nil
+			})
+			err := orcaAgent.Session.Intervene(context.Background(), SessionInfo{ID: c.id, state: c.state}, intervenePrompt)
+			if err == nil || !strings.Contains(err.Error(), c.state) || !strings.Contains(err.Error(), "等待人工处理") {
+				t.Fatalf("等待人工处理的会话应拒绝发送,得到 %v", err)
+			}
+			if ran {
+				t.Error("等待人工处理的会话不应调用 orca-ide")
+			}
+		})
+	}
+}
+
+func TestTerminalHandleSplitsPaneKeyAtLastColon(t *testing.T) {
+	terminals := []orcaTerminal{
+		{Handle: "term-1", TabID: "tab:with:colon", LeafID: "leaf1", Connected: true},
+		{Handle: "term-2", TabID: "tab", LeafID: "leaf2", Connected: true},
+	}
+	if got, ok := terminalHandle("tab:with:colon:leaf1", terminals); !ok || got != "term-1" {
+		t.Errorf("paneKey 应按最后一个冒号切分,得到 %q, %v", got, ok)
+	}
+	if got, ok := terminalHandle("tab:leaf2", terminals); !ok || got != "term-2" {
+		t.Errorf("普通 paneKey 应匹配,得到 %q, %v", got, ok)
+	}
+	if _, ok := terminalHandle("nocolon", terminals); ok {
+		t.Error("没有冒号的 paneKey 不应匹配")
+	}
+}
+
+func TestOrcaListKeepsQuietForDoneOnly(t *testing.T) {
+	stubSessionCommand(t, func(_ context.Context, _ string, args ...string) (cmdResult, error) {
+		if strings.Join(args, " ") == "agent list --json" {
+			return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"agents":[
+				{"orcaSessionId":"chat-1","kind":"chat","agent":"codex","state":"done"},
+				{"orcaSessionId":"chat-2","kind":"chat","agent":"codex","state":"blocked"},
+				{"orcaSessionId":"chat-3","kind":"chat","agent":"codex","state":"waiting"},
+				{"kind":"terminal","agent":"codex","state":"done","paneKey":"tab1:leaf1"},
+				{"kind":"terminal","agent":"codex","state":"blocked","paneKey":"tab1:leaf2"},
+				{"kind":"terminal","agent":"codex","state":"waiting","paneKey":"tab1:leaf3"}]}}`}, nil
+		}
+		return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"terminals":[
+			{"handle":"term-1","tabId":"tab1","leafId":"leaf1","connected":true},
+			{"handle":"term-2","tabId":"tab1","leafId":"leaf2","connected":true},
+			{"handle":"term-3","tabId":"tab1","leafId":"leaf3","connected":true}]}}`}, nil
+	})
+	sessions, err := orcaAgent.Session.List(context.Background())
+	if err != nil {
+		t.Fatalf("查会话失败: %v", err)
+	}
+	want := []SessionInfo{
+		{ID: orcaChatID + "chat-1", Label: "codex", quiet: true, state: "done"},
+		{ID: orcaChatID + "chat-2", Label: "codex", quiet: false, state: "blocked"},
+		{ID: orcaChatID + "chat-3", Label: "codex", quiet: false, state: "waiting"},
+		{ID: "term-1", Label: "codex", quiet: true, state: "done"},
+		{ID: "term-2", Label: "codex", quiet: false, state: "blocked"},
+		{ID: "term-3", Label: "codex", quiet: false, state: "waiting"},
+	}
+	if !slices.Equal(sessions, want) {
+		t.Errorf("会话 = %v,应为 %v", sessions, want)
+	}
+}
+
+func TestOrcaBlockedOrWaitingSessionAbortsUpgrade(t *testing.T) {
+	cases := []struct {
+		name  string
+		state string
+		chat  bool
+	}{
+		{"chat blocked", orcaBlocked, true},
+		{"chat waiting", orcaWaiting, true},
+		{"terminal blocked", orcaBlocked, false},
+		{"terminal waiting", orcaWaiting, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			stubProcesses(t, gateProcs)
+			terminated := stubTerminate(t)
+			sent := false
+			stubSessionCommand(t, func(_ context.Context, name string, args ...string) (cmdResult, error) {
+				line := name + " " + strings.Join(args, " ")
+				switch {
+				case strings.HasSuffix(line, "agent list --json"):
+					if c.chat {
+						return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"agents":[{"orcaSessionId":"chat-1","kind":"chat","agent":"codex","workspace":"w","title":"t","state":"` + c.state + `"}]}}`}, nil
+					}
+					return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"agents":[{"kind":"terminal","agent":"codex","state":"` + c.state + `","paneKey":"tab1:leaf1"}]}}`}, nil
+				case strings.HasSuffix(line, "terminal list --json"):
+					return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"terminals":[{"handle":"term-1","tabId":"tab1","leafId":"leaf1","connected":true}]}}`}, nil
+				}
+				sent = true
+				return cmdResult{Code: 0, Stdout: `{"ok":true,"result":{"messageId":"msg-1"}}`}, nil
+			})
+			upgraded := false
+			a := Agent{
+				Name:    "orca",
+				Session: orcaAgent.Session,
+				Upgrade: func(context.Context, Opts) error {
+					upgraded = true
+					return nil
+				},
+			}
+			var buf bytes.Buffer
+			err := a.UpgradeChecked(context.Background(), Opts{Out: &buf})
+			if !errors.Is(err, ErrAborted) || errors.Is(err, ErrSkipped) {
+				t.Fatalf("应返回 ErrAborted,得到 %v", err)
+			}
+			if upgraded || len(*terminated) != 0 {
+				t.Errorf("中止时不应升级或终止进程,upgraded=%v terminated=%v", upgraded, *terminated)
+			}
+			if sent {
+				t.Error("等待人工处理时不应发送任何消息")
+			}
+			if out := buf.String(); !strings.Contains(out, "等待人工处理") || !strings.Contains(out, "未终止进程") {
+				t.Errorf("输出应说明等待人工处理且未终止,实际:\n%s", out)
+			}
+		})
 	}
 }
 

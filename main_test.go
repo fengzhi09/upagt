@@ -458,3 +458,80 @@ func TestPrintStatusShowsLatestUnknown(t *testing.T) {
 		t.Fatalf("最新版本未知时仍应显示已安装版本,实际:\n%s", out)
 	}
 }
+
+func TestParseArgsForce(t *testing.T) {
+	cases := []struct {
+		name  string
+		args  []string
+		force bool
+		all   bool
+		dry   bool
+		names []string
+	}{
+		{name: "force with all", args: []string{"--force", "all"}, force: true, all: true},
+		{name: "force with name", args: []string{"orca", "--force"}, force: true, names: []string{"orca"}},
+		{name: "force with dry run", args: []string{"--dry-run", "--force"}, force: true, dry: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			o, err := parseArgs(c.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o.force != c.force || o.all != c.all || o.dryRun != c.dry {
+				t.Fatalf("force=%v all=%v dryRun=%v,应为 %v %v %v", o.force, o.all, o.dryRun, c.force, c.all, c.dry)
+			}
+			if strings.Join(o.names, ",") != strings.Join(c.names, ",") {
+				t.Fatalf("names = %v,应为 %v", o.names, c.names)
+			}
+		})
+	}
+}
+
+func TestUsageMentionsForce(t *testing.T) {
+	u := usageText()
+	if !strings.Contains(u, "--force") {
+		t.Fatal("帮助里应出现 --force")
+	}
+	if !strings.Contains(u, "跳过会话闸门") {
+		t.Fatalf("帮助应说明 --force 的作用,实际:\n%s", u)
+	}
+}
+
+func TestForcePropagatesInNamedAndAllModes(t *testing.T) {
+	for _, all := range []bool{false, true} {
+		name := "named"
+		if all {
+			name = "all"
+		}
+		t.Run(name, func(t *testing.T) {
+			cur := "1.0.0"
+			sawForce := false
+			a := agent.Agent{
+				Name:    "force-agent",
+				Current: func(context.Context) (string, error) { return cur, nil },
+				Latest:  func(context.Context, agent.Opts) (string, error) { return "2.0.0", nil },
+				Upgrade: func(_ context.Context, o agent.Opts) error {
+					sawForce = o.Force
+					cur = "2.0.0"
+					return nil
+				},
+			}
+			m := &manifest.Manifest{Agents: map[string]manifest.Entry{}}
+			var buf bytes.Buffer
+			opts := agent.Opts{Manifest: m, Out: &buf, Force: true}
+			var code int
+			if all {
+				code = upgradeAll([]agent.Agent{a}, opts)
+			} else {
+				code = upgradeAgents([]agent.Agent{a}, opts, false)
+			}
+			if code != 0 {
+				t.Fatalf("退出码应为 0,实际 %d,输出:\n%s", code, buf.String())
+			}
+			if !sawForce {
+				t.Error("--force 应传到升级动作")
+			}
+		})
+	}
+}

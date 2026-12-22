@@ -31,6 +31,7 @@ type options struct {
 	all         bool
 	status      bool
 	dryRun      bool
+	force       bool
 	ghProxy     string
 	manifestSrc string
 	help        bool
@@ -54,6 +55,7 @@ func usageText() string {
 
 参数:
   --dry-run              只打印将要执行的命令
+  --force                跳过会话闸门直接升级，不干预会话也不终止进程
   --gh-proxy[=URL]       给 GitHub 下载链接加前缀,默认 https://ghfast.top/
   --manifest <URL|文件>  指定清单,覆盖平台支持、最新版本与下载地址
   --version              显示 upagt 版本
@@ -89,6 +91,8 @@ func parseArgs(args []string) (options, error) {
 			o.version = true
 		case a == "--dry-run":
 			o.dryRun = true
+		case a == "--force":
+			o.force = true
 		case a == "--gh-proxy":
 			if i+1 < len(args) && isURL(args[i+1]) {
 				i++
@@ -144,7 +148,7 @@ func run(args []string) int {
 		return 0
 	}
 
-	opts := agent.Opts{In: os.Stdin, Out: os.Stdout, DryRun: o.dryRun, GHProxy: o.ghProxy}
+	opts := agent.Opts{In: os.Stdin, Out: os.Stdout, DryRun: o.dryRun, Force: o.force, GHProxy: o.ghProxy}
 	m, err := loadManifest(context.Background(), o.manifestSrc)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "读取清单失败:", err)

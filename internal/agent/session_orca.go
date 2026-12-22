@@ -25,6 +25,9 @@ const (
 	// orcaResumeHint says where an Orca session is brought back: Orca has
 	// no command for it.
 	orcaResumeHint = "Orca 没有按会话 id 恢复的 CLI 命令,请在面板 Agent Session History 里 Resume"
+	// orcaRuntimeHint turns the runtime_unavailable error into what the user
+	// can do about it.
+	orcaRuntimeHint = "Orca 运行时不可用（runtime_unavailable）。常见原因是 Orca 桌面版没在运行、读不到运行时元数据；请先启动 Orca 桌面版后再升级。"
 )
 
 // orcaEnvelope is the shape of every orca-ide answer: what the command was
@@ -47,6 +50,22 @@ func (e *orcaError) String() string {
 	return e.Code
 }
 
+// orcaAPIError is an error orca-ide reported in its envelope. The code is kept
+// so a caller can act on a specific failure without parsing the message.
+type orcaAPIError struct {
+	cmd     string
+	code    string
+	message string
+}
+
+func (e *orcaAPIError) Error() string {
+	detail := e.message
+	if detail == "" {
+		detail = e.code
+	}
+	return fmt.Sprintf("%s: %s", e.cmd, detail)
+}
+
 // orcaAsk runs an orca-ide command and unwraps its answer into into. The
 // exit status is returned rather than judged: for a wait it is part of the
 // answer.
@@ -64,7 +83,11 @@ func orcaAsk(ctx context.Context, into any, args ...string) (int, error) {
 	}
 	if !env.OK {
 		if env.Error != nil {
-			return res.Code, fmt.Errorf("%s: %s", commandLine(orcaCLI, args), env.Error)
+			return res.Code, &orcaAPIError{
+				cmd:     commandLine(orcaCLI, args),
+				code:    env.Error.Code,
+				message: env.Error.Message,
+			}
 		}
 		return res.Code, commandFailure(ctx, orcaCLI, args, res, err)
 	}
@@ -146,7 +169,7 @@ func orcaList(ctx context.Context) ([]SessionInfo, error) {
 		Truncated bool              `json:"truncated"`
 	}
 	if err := orcaCall(ctx, &listing, "agent", "list", "--json"); err != nil {
-		return nil, err
+		return nil, orcaListError(err)
 	}
 	// An agent missing from a cut-off list would never be told.
 	if listing.Truncated {
@@ -174,7 +197,7 @@ func orcaList(ctx context.Context) ([]SessionInfo, error) {
 				Terminals []orcaTerminal `json:"terminals"`
 			}
 			if err := orcaCall(ctx, &inventory, "terminal", "list", "--json"); err != nil {
-				return nil, err
+				return nil, orcaListError(err)
 			}
 			terminals, known = inventory.Terminals, true
 		}
@@ -191,6 +214,27 @@ func orcaList(ctx context.Context) ([]SessionInfo, error) {
 		})
 	}
 	return sessions, nil
+}
+
+// orcaListError rewrites the failure of a missing Orca runtime into what the
+// user can do about it, keeping the original error for diagnosis. Every other
+// error is returned unchanged.
+func orcaListError(err error) error {
+	if err == nil {
+		return nil
+	}
+	unavailable := false
+	var apiErr *orcaAPIError
+	if errors.As(err, &apiErr) && strings.Contains(apiErr.code, "runtime_unavailable") {
+		unavailable = true
+	}
+	if !unavailable && strings.Contains(err.Error(), "runtime_unavailable") {
+		unavailable = true
+	}
+	if !unavailable {
+		return err
+	}
+	return fmt.Errorf("%s（原始错误：%w）", orcaRuntimeHint, err)
 }
 
 // terminalHandle is the handle of the live terminal a pane key names.

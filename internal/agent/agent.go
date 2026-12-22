@@ -85,6 +85,7 @@ func ActionFor(st State) Action {
 type Opts struct {
 	GHProxy  string
 	DryRun   bool
+	Force    bool
 	Manifest *manifest.Manifest
 	In       io.Reader
 	Out      io.Writer
@@ -155,9 +156,15 @@ func (a Agent) UpgradeChecked(ctx context.Context, o Opts) error {
 	if !a.Supported(o) {
 		return fmt.Errorf("%s 不支持当前平台 %s", a.Name, Platform())
 	}
-	resume, err := prepareUpgrade(ctx, a, o)
-	if err != nil {
-		return err
+	var resume []string
+	if o.Force && !o.DryRun {
+		warnForce(o, a)
+	} else {
+		var err error
+		resume, err = prepareUpgradeFn(ctx, a, o)
+		if err != nil {
+			return err
+		}
 	}
 	if err := a.Upgrade(ctx, o); err != nil {
 		return err

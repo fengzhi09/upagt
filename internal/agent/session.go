@@ -121,6 +121,30 @@ var (
 // running processes first and, when it finds any, skips the agent or gets its
 // sessions ready to be resumed. It returns the lines to print once the
 // upgrade went through. A dry run replaces nothing, so it passes.
+// prepareUpgradeFn is the session gate. It is a variable so a test can check
+// that --force never calls the gate.
+var prepareUpgradeFn = prepareUpgrade
+
+// warnForce prints one line before --force skips the session gate, naming the
+// running processes that are left alone.
+func warnForce(o Opts, a Agent) {
+	procs := runningProcessesFn(a.Session)
+	line := "警告: 已启用 --force,跳过会话闸门"
+	if len(procs) == 0 {
+		fmt.Fprintln(outWriter(o), line+",未发现运行中的进程")
+		return
+	}
+	parts := make([]string, 0, len(procs))
+	for _, p := range procs {
+		if p.Args == "" {
+			parts = append(parts, strconv.Itoa(p.PID))
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%d %s", p.PID, p.Args))
+	}
+	fmt.Fprintln(outWriter(o), line+",忽略运行中的进程: "+strings.Join(parts, "; "))
+}
+
 func prepareUpgrade(ctx context.Context, a Agent, o Opts) ([]string, error) {
 	if o.DryRun {
 		return nil, nil

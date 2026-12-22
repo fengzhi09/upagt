@@ -41,6 +41,8 @@ const (
 	// Lower bound for the version column; a very narrow terminal stops
 	// shrinking it.
 	minVersionColWidth = 8
+	// forceNotice is shown right below the banner when --force is on.
+	forceNotice = "已启用 --force，跳过会话闸门"
 )
 
 // Banner is the first line upagt prints in every mode: the version and
@@ -849,6 +851,10 @@ func (m Model) resultReserveLines() int {
 // height, plus the number of rows hidden above and below it. A list that
 // does not fit returns a slice around the cursor, which is always inside
 // the window.
+func (m Model) forceNoticeOn() bool {
+	return m.opts.Force && !m.opts.DryRun
+}
+
 func (m Model) listWindow() (start, end, above, below int) {
 	n := len(m.rows)
 	if n == 0 {
@@ -859,11 +865,15 @@ func (m Model) listWindow() (start, end, above, below int) {
 	}
 	// The progress area and the result area take rows too, so the list only
 	// gets what is left, otherwise the key help line falls off the screen.
-	avail := m.height - viewFixedLines - m.upgradeLines() - m.resultReserveLines()
+	fixed := viewFixedLines
+	if m.forceNoticeOn() {
+		fixed++
+	}
+	avail := m.height - fixed - m.upgradeLines() - m.resultReserveLines()
 	if n <= avail {
 		return 0, n, 0, 0
 	}
-	budget := m.height - viewFixedLines - viewMinUpgradeLines
+	budget := m.height - fixed - viewMinUpgradeLines
 	if avail < budget {
 		budget = avail
 	}
@@ -912,6 +922,9 @@ func (m Model) View() tea.View {
 
 	versionCols := m.versionCols()
 	add(m.banner)
+	if m.forceNoticeOn() {
+		add(forceNotice)
+	}
 	add("")
 	add(fmt.Sprintf("      %s %s %s %s",
 		padCell("NAME", nameColWidth),

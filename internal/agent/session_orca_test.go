@@ -459,3 +459,50 @@ func TestOrcaSessionResumeNote(t *testing.T) {
 		t.Errorf("orca 的 Patterns = %q,应为 %q", s.Patterns, wantPatterns)
 	}
 }
+
+func TestOrcaListRewritesRuntimeUnavailable(t *testing.T) {
+	raw := "runtime metadata is missing"
+	stubSessionCommand(t, func(context.Context, string, ...string) (cmdResult, error) {
+		return cmdResult{
+			Code:   1,
+			Stdout: `{"ok":false,"error":{"code":"runtime_unavailable","message":"runtime metadata is missing"}}`,
+		}, errors.New("exit status 1")
+	})
+	_, err := orcaAgent.Session.List(context.Background())
+	if err == nil {
+		t.Fatal("Orca 运行时不可用时应报错")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"Orca 运行时不可用",
+		"runtime_unavailable",
+		"常见原因",
+		"启动 Orca 桌面版",
+		"原始错误",
+		"orca-ide agent list --json",
+		raw,
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("错误提示应包含 %q,实际 %q", want, msg)
+		}
+	}
+}
+
+func TestOrcaListKeepsOtherErrors(t *testing.T) {
+	stubSessionCommand(t, func(context.Context, string, ...string) (cmdResult, error) {
+		return cmdResult{
+			Code:   1,
+			Stdout: `{"ok":false,"error":{"code":"invalid_argument","message":"bad terminal"}}`,
+		}, errors.New("exit status 1")
+	})
+	_, err := orcaAgent.Session.List(context.Background())
+	if err == nil {
+		t.Fatal("orca-ide 报错时应返回错误")
+	}
+	if got, want := err.Error(), "orca-ide agent list --json: bad terminal"; got != want {
+		t.Errorf("其它错误不应改写,得到 %q,应为 %q", got, want)
+	}
+	if strings.Contains(err.Error(), "Orca 运行时不可用") {
+		t.Errorf("其它错误不应出现运行时不可用提示: %v", err)
+	}
+}

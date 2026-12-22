@@ -1577,3 +1577,38 @@ func TestNarrowTerminalKeepsStatusColumn(t *testing.T) {
 		})
 	}
 }
+
+func TestForceNoticeAndUpgradeOption(t *testing.T) {
+	m := New([]agent.Agent{{Name: "alpha"}}, agent.Opts{Out: io.Discard, Force: true}, Banner("0.1.6"))
+	m.rows = []row{{name: "alpha", state: agent.StateUpgradable, selected: true}}
+	m.pending = 0
+	lines := viewLines(m)
+	if len(lines) < 2 || lines[0] != Banner("0.1.6") {
+		t.Fatalf("首行应为横幅,实际:\n%s", strings.Join(lines, "\n"))
+	}
+	if lines[1] != forceNotice {
+		t.Fatalf("横幅之后应提示 %q,实际 %q", forceNotice, lines[1])
+	}
+	if plain := New(nil, agent.Opts{Out: io.Discard}, Banner("0.1.6")); strings.Contains(plain.View().Content, forceNotice) {
+		t.Error("不带 --force 时不应显示提示")
+	}
+
+	sawForce := false
+	m.lookup = fakeLookup(agent.Agent{Name: "alpha"})
+	m.sudoNeedsPassword = func() bool { return false }
+	m.runUpgrade = func(_ context.Context, _ agent.Agent, o agent.Opts) error {
+		sawForce = o.Force
+		return nil
+	}
+	next, cmd := m.Update(enter())
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatal("开始升级应返回命令")
+	}
+	if msg := cmd(); msg == nil {
+		t.Fatal("升级命令应返回消息")
+	}
+	if !sawForce {
+		t.Error("界面升级应收到 Force=true")
+	}
+}

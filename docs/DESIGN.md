@@ -464,3 +464,43 @@ claude:
 - 终止前重抓与 PID 复用校验的测试。
 - `quiet` 只表示没有进行中的回合;提示发不出去必须是 `Intervene` 错误,测试要覆盖两者的区别。
 
+## v0.1.9 下载
+
+### 事故
+
+2026-12-22 交互升级卡在 chatgpt 的 deb 下载上,界面 10 分钟不动。临时文件停在 89 MB / 524 MB,进程已死。
+`downloadAs` 用 `&http.Client{}` 没有超时,`io.Copy` 不输出任何进度,没有重试,也没有续传;
+本机 `https_proxy` 抽风时连接停住,就成了永久挂起。
+
+### 数据形状
+
+```go
+type downloadProgress struct {
+    Written int64 // 已写入文件的字节数
+    Total   int64 // 服务端声明的总字节数;未知时为 -1
+    Speed   int64 // 最近一个统计窗口的字节每秒
+}
+```
+
+### 流程
+
+- `downloadAs(ctx, url, pattern, userAgent, progress)`;`progress` 为 nil 时完全静默。
+- 临时文件在入口创建一次,所有重试共用同一个文件,路径不变。
+- 每次尝试:启动看门狗,发请求(已有字节时带 `Range: bytes=<written>-`),读响应体,每块上报活动。
+- 看门狗:连续 `downloadStallTimeout`(默认 30 秒)没有活动就取消这次尝试;响应头到达与每块字节都会重置计时。
+- 206 追加写;200 截断从头写;416 读 `Content-Range: bytes */<total>`,本地大小不小于 total 判完成,否则截断重下;其余非 2xx/206 视为可重试。
+- 重试 `downloadMaxRetries`(默认 4)次,退避从 `downloadRetryBase`(默认 2 秒)起翻倍。
+- 进度至多每秒一行,写 `o.Out`;`o.Out` 为 nil 时不产生回调。
+- 任何失败路径都删临时文件。
+
+### 接缝与测试
+
+- `downloadAsFunc`、`downloadStallTimeout`、`downloadMaxRetries`、`downloadRetryBase` 可替换;测试一律用 `httptest.Server`,不发真实网络请求。
+- 用例:正常、nil 静默、停滞超时、206 续传、200 回退、416 判完成、416 截断重下、重试用尽、进度节流、进度行格式、校验不符删临时文件。
+- 看门狗 goroutine 在每次尝试结束前收束,`-race` 干净。
+
+### 不做的事
+
+- 不静默绕过代理。继承 `https_proxy` 是 Go 的默认行为,代理坏掉就按停滞超时如实报错。
+- 不给下载设整体超时,那会误杀正常的长下载。
+

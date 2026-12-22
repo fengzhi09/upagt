@@ -525,7 +525,7 @@ func TestComfyDesktopUpgradeDownloadsOnce(t *testing.T) {
 		swapPlatform(t, goos, goarch)
 		downloads := 0
 		var gotPath, gotKind string
-		downloadAsFunc = func(ctx context.Context, url, pattern, ua string) (downloaded, error) {
+		downloadAsFunc = func(ctx context.Context, url, pattern, ua string, progress func(downloadProgress)) (downloaded, error) {
 			downloads++
 			return downloaded{Path: "/tmp/upagt-comfy-1", Name: served, FinalURL: url}, nil
 		}
@@ -554,7 +554,7 @@ func TestComfyDesktopUpgradeRejectsWrongFileKind(t *testing.T) {
 	oldDownload, oldInstall := downloadAsFunc, installDownloadedFunc
 	t.Cleanup(func() { downloadAsFunc, installDownloadedFunc = oldDownload, oldInstall })
 	swapPlatform(t, "darwin", "arm64")
-	downloadAsFunc = func(ctx context.Context, url, pattern, ua string) (downloaded, error) {
+	downloadAsFunc = func(ctx context.Context, url, pattern, ua string, progress func(downloadProgress)) (downloaded, error) {
 		return downloaded{Path: "/tmp/upagt-comfy-1", Name: "Comfy Desktop 1.2.5 - arm64.AppImage", FinalURL: url}, nil
 	}
 	installed := false
@@ -737,7 +737,7 @@ func TestDesktopChannelsDownloadOnce(t *testing.T) {
 		swapPlatform(t, "darwin", "arm64")
 		downloads, installs := 0, 0
 		var gotPath string
-		downloadAsFunc = func(ctx context.Context, url, pattern, ua string) (downloaded, error) {
+		downloadAsFunc = func(ctx context.Context, url, pattern, ua string, progress func(downloadProgress)) (downloaded, error) {
 			downloads++
 			return downloaded{Path: "/tmp/upagt-one", Name: "app.dmg", FinalURL: url}, nil
 		}
@@ -770,7 +770,7 @@ func TestClaudeDesktopErrorNamesDownloadPage(t *testing.T) {
 	defer srv.Close()
 	oldDownload := downloadAsFunc
 	t.Cleanup(func() { downloadAsFunc = oldDownload })
-	downloadAsFunc = func(ctx context.Context, url, pattern, ua string) (downloaded, error) {
+	downloadAsFunc = func(ctx context.Context, url, pattern, ua string, progress func(downloadProgress)) (downloaded, error) {
 		_, err := fetch(ctx, srv.URL, ua)
 		return downloaded{}, err
 	}

@@ -77,7 +77,7 @@ func installMsix(ctx context.Context, o Opts, url string) error {
 	if o.DryRun {
 		return installDownloadedFunc(ctx, o, "<临时文件>.msix", "msix")
 	}
-	file, err := downloadAsFunc(ctx, target, "upagt-*.msix", "upagt")
+	file, err := downloadAsFunc(ctx, target, "upagt-*.msix", "upagt", downloadProgressPrinter(o))
 	if err != nil {
 		return err
 	}

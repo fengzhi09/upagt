@@ -431,7 +431,7 @@ func stubAptInstalledVersion(t *testing.T, version string) {
 func stubAptDownload(t *testing.T, content string, downloads *int) {
 	t.Helper()
 	old := downloadAsFunc
-	downloadAsFunc = func(ctx context.Context, url, pattern, ua string) (downloaded, error) {
+	downloadAsFunc = func(ctx context.Context, url, pattern, ua string, progress func(downloadProgress)) (downloaded, error) {
 		if downloads != nil {
 			*downloads++
 		}

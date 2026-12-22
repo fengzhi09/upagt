@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -100,13 +102,33 @@ type downloaded struct {
 	FinalURL string
 }
 
+// downloadProgress is the progress of one download at one moment.
+type downloadProgress struct {
+	Written int64 // bytes already written to the temporary file
+	Total   int64 // total bytes the server declared; -1 when unknown
+	Speed   int64 // bytes per second in the latest interval
+}
+
+var (
+	// downloadStallTimeout is how long a download may go without receiving
+	// new bytes before the attempt is cancelled. It is deliberately not an
+	// http.Client timeout: a healthy large download can take many minutes.
+	downloadStallTimeout = 30 * time.Second
+	// downloadRetryBase is the first retry backoff; every retry doubles it.
+	downloadRetryBase = 2 * time.Second
+	// downloadMaxRetries is how often a failed attempt is retried.
+	downloadMaxRetries = 4
+	// downloadProgressInterval is the minimum gap between progress reports.
+	downloadProgressInterval = time.Second
+)
+
 // downloadAsFunc is the file download. It is a variable so a test can count
 // how often a file was fetched.
 var downloadAsFunc = downloadAs
 
 // download writes a URL to a new temporary file and returns its path.
-func download(ctx context.Context, url, pattern string) (string, error) {
-	file, err := downloadAsFunc(ctx, url, pattern, "upagt")
+func download(ctx context.Context, url, pattern string, progress func(downloadProgress)) (string, error) {
+	file, err := downloadAsFunc(ctx, url, pattern, "upagt", progress)
 	if err != nil {
 		return "", err
 	}
@@ -116,31 +138,362 @@ func download(ctx context.Context, url, pattern string) (string, error) {
 // downloadAs writes a URL to a new temporary file and describes what was
 // served. Servers that serve a different file per User-Agent need the caller
 // to pick the agent, and the served file name tells the caller what it got.
-func downloadAs(ctx context.Context, url, pattern, userAgent string) (downloaded, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return downloaded{}, err
-	}
-	req.Header.Set("User-Agent", userAgent)
-	resp, err := (&http.Client{}).Do(req)
-	if err != nil {
-		return downloaded{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return downloaded{}, fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
-	}
+// A nil progress callback keeps the download silent.
+func downloadAs(ctx context.Context, url, pattern, userAgent string, progress func(downloadProgress)) (downloaded, error) {
 	f, err := os.CreateTemp("", pattern)
 	if err != nil {
 		return downloaded{}, err
 	}
-	defer f.Close()
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		os.Remove(f.Name())
-		return downloaded{}, err
+	path := f.Name()
+	ok := false
+	defer func() {
+		f.Close()
+		if !ok {
+			os.Remove(path)
+		}
+	}()
+
+	reporter := &downloadReporter{progress: progress, interval: downloadProgressInterval}
+	var lastErr error
+	attempts := downloadMaxRetries + 1
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			delay := downloadRetryBase << (attempt - 1)
+			if err := sleepDownloadRetry(ctx, delay); err != nil {
+				return downloaded{}, err
+			}
+		}
+		result, retryable, err := downloadAttempt(ctx, f, url, userAgent, reporter)
+		if err == nil {
+			ok = true
+			result.Path = path
+			return result, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return downloaded{}, ctx.Err()
+		}
+		if !retryable {
+			return downloaded{}, err
+		}
 	}
-	final := resp.Request.URL.String()
-	return downloaded{Path: f.Name(), Name: servedFileName(resp, url), FinalURL: final}, nil
+	return downloaded{}, fmt.Errorf("下载失败(已重试 %d 次): %w", downloadMaxRetries, lastErr)
+}
+
+// downloadAttempt fetches the file once into f, resuming from the bytes that
+// are already there. The second result says whether a failure may be retried.
+func downloadAttempt(ctx context.Context, f *os.File, url, userAgent string, reporter *downloadReporter) (downloaded, bool, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return downloaded{}, false, err
+	}
+	written := info.Size()
+	reporter.resetWindow(written, time.Now())
+
+	attemptCtx, cancel := context.WithCancel(ctx)
+	stall := downloadStallTimeout
+	var stalled atomic.Bool
+	activity := make(chan struct{}, 1)
+	stopWatch := make(chan struct{})
+	watchStopped := make(chan struct{})
+	go func() {
+		defer close(watchStopped)
+		watchDownloadStall(cancel, activity, stopWatch, &stalled, stall)
+	}()
+	defer func() {
+		close(stopWatch)
+		<-watchStopped
+		cancel()
+	}()
+
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return downloaded{}, false, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	if written > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", written))
+	}
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		return downloaded{}, true, downloadAttemptError(ctx, url, err, &stalled, stall)
+	}
+	defer resp.Body.Close()
+	touchDownloadActivity(activity)
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		total := parseContentRangeTotal(resp.Header.Get("Content-Range"))
+		if total >= 0 && written >= total {
+			reporter.finish(written, total, time.Now())
+			return downloaded{Name: servedFileName(resp, url), FinalURL: responseFinalURL(resp, url)}, true, nil
+		}
+		if err := f.Truncate(0); err != nil {
+			return downloaded{}, false, err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return downloaded{}, false, err
+		}
+		if total >= 0 {
+			return downloaded{}, true, fmt.Errorf("%s: HTTP 416: 服务器总长 %d 字节, 本地已有 %d 字节, 已清空重下", url, total, written)
+		}
+		return downloaded{}, true, fmt.Errorf("%s: HTTP 416: 缺少 Content-Range 总长, 已清空重下", url)
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return downloaded{}, true, fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
+	}
+
+	startOffset := written
+	if resp.StatusCode == http.StatusOK {
+		if err := f.Truncate(0); err != nil {
+			return downloaded{}, false, err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return downloaded{}, false, err
+		}
+		written = 0
+		startOffset = 0
+		reporter.resetWindow(0, time.Now())
+	} else if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		return downloaded{}, false, err
+	}
+
+	total := int64(-1)
+	if resp.StatusCode == http.StatusPartialContent {
+		total = parseContentRangeTotal(resp.Header.Get("Content-Range"))
+		if total < 0 && resp.ContentLength >= 0 {
+			total = startOffset + resp.ContentLength
+		}
+	} else if resp.ContentLength >= 0 {
+		total = resp.ContentLength
+	}
+
+	buf := make([]byte, 64*1024)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return downloaded{}, false, werr
+			}
+			written += int64(n)
+			touchDownloadActivity(activity)
+			reporter.report(written, total, time.Now())
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			if ctx.Err() != nil {
+				return downloaded{}, false, ctx.Err()
+			}
+			if stalled.Load() {
+				return downloaded{}, true, downloadStalledError(stall)
+			}
+			return downloaded{}, true, rerr
+		}
+	}
+	if total >= 0 && written < total {
+		return downloaded{}, true, fmt.Errorf("下载不完整: 已有 %d / %d 字节", written, total)
+	}
+	reporter.finish(written, total, time.Now())
+	return downloaded{Name: servedFileName(resp, url), FinalURL: responseFinalURL(resp, url)}, true, nil
+}
+
+// responseFinalURL is the URL the request landed on after redirects.
+func responseFinalURL(resp *http.Response, url string) string {
+	if resp.Request != nil && resp.Request.URL != nil {
+		return resp.Request.URL.String()
+	}
+	return url
+}
+
+// downloadStalledError reports that no bytes arrived for the stall timeout.
+func downloadStalledError(timeout time.Duration) error {
+	return fmt.Errorf("下载停滞: 连续 %s 没有收到新数据", timeout)
+}
+
+// downloadAttemptError turns a request error into either the stall error or
+// the underlying cause.
+func downloadAttemptError(ctx context.Context, url string, err error, stalled *atomic.Bool, timeout time.Duration) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if stalled.Load() {
+		return downloadStalledError(timeout)
+	}
+	return fmt.Errorf("%s: %w", url, err)
+}
+
+// watchDownloadStall cancels the attempt when activity stops for the stall
+// timeout. The timeout covers waiting for headers as well as reading the body.
+func watchDownloadStall(cancel context.CancelFunc, activity <-chan struct{}, stop <-chan struct{}, stalled *atomic.Bool, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-activity:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(timeout)
+		case <-timer.C:
+			stalled.Store(true)
+			cancel()
+			return
+		case <-stop:
+			return
+		}
+	}
+}
+
+func touchDownloadActivity(activity chan<- struct{}) {
+	select {
+	case activity <- struct{}{}:
+	default:
+	}
+}
+
+func sleepDownloadRetry(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			return nil
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// parseContentRangeTotal reads the total size from a Content-Range header such
+// as "bytes 100-199/200". It returns -1 when the total is unknown.
+func parseContentRangeTotal(value string) int64 {
+	i := strings.LastIndex(value, "/")
+	if i < 0 {
+		return -1
+	}
+	total, err := strconv.ParseInt(strings.TrimSpace(value[i+1:]), 10, 64)
+	if err != nil || total < 0 {
+		return -1
+	}
+	return total
+}
+
+// downloadReporter throttles progress callbacks and keeps the speed window.
+type downloadReporter struct {
+	progress    func(downloadProgress)
+	interval    time.Duration
+	windowStart time.Time
+	windowBase  int64
+	lastEmit    time.Time
+	emitted     bool
+}
+
+func (r *downloadReporter) resetWindow(written int64, now time.Time) {
+	r.windowStart = now
+	r.windowBase = written
+}
+
+func (r *downloadReporter) report(written, total int64, now time.Time) {
+	if r.progress == nil {
+		return
+	}
+	if r.emitted {
+		if now.Sub(r.lastEmit) < r.interval {
+			return
+		}
+	} else if now.Sub(r.windowStart) < r.interval {
+		return
+	}
+	r.emit(written, total, now)
+}
+
+func (r *downloadReporter) finish(written, total int64, now time.Time) {
+	if r.progress == nil {
+		return
+	}
+	if r.emitted && now.Sub(r.lastEmit) < r.interval {
+		return
+	}
+	r.emit(written, total, now)
+}
+
+func (r *downloadReporter) emit(written, total int64, now time.Time) {
+	elapsed := now.Sub(r.windowStart)
+	var speed int64
+	if elapsed > 0 {
+		speed = int64(float64(written-r.windowBase) / elapsed.Seconds())
+	}
+	if speed < 0 {
+		speed = 0
+	}
+	r.progress(downloadProgress{Written: written, Total: total, Speed: speed})
+	r.emitted = true
+	r.lastEmit = now
+	r.windowStart = now
+	r.windowBase = written
+}
+
+// downloadProgressPrinter returns the callback that prints progress lines to
+// o.Out. A nil Out keeps the download silent.
+func downloadProgressPrinter(o Opts) func(downloadProgress) {
+	if o.Out == nil {
+		return nil
+	}
+	return func(p downloadProgress) {
+		fmt.Fprintln(o.Out, formatDownloadProgress(p))
+	}
+}
+
+// formatDownloadProgress renders one progress line. An unknown total is left
+// out, so only the downloaded size and speed remain.
+func formatDownloadProgress(p downloadProgress) string {
+	var b strings.Builder
+	b.WriteString("已下载 ")
+	b.WriteString(formatDownloadSize(p.Written))
+	if p.Total > 0 {
+		percent := p.Written * 100 / p.Total
+		if percent > 100 {
+			percent = 100
+		}
+		fmt.Fprintf(&b, " / %s (%d%%)", formatDownloadSize(p.Total), percent)
+	}
+	b.WriteString(" · ")
+	b.WriteString(formatDownloadSpeed(p.Speed))
+	return b.String()
+}
+
+func formatDownloadSize(n int64) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	case n >= 1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func formatDownloadSpeed(speed int64) string {
+	if speed < 0 {
+		speed = 0
+	}
+	switch {
+	case speed >= 1024*1024:
+		return fmt.Sprintf("%.1f MB/s", float64(speed)/(1024*1024))
+	case speed >= 1024:
+		return fmt.Sprintf("%d KB/s", speed/1024)
+	default:
+		return fmt.Sprintf("%d B/s", speed)
+	}
 }
 
 // servedFileName returns the file name the server offered. A server that
@@ -246,7 +599,7 @@ func installDeb(ctx context.Context, o Opts, url string) error {
 	if o.DryRun {
 		return installDownloadedFunc(ctx, o, "<临时文件>.deb", "deb")
 	}
-	file, err := downloadAsFunc(ctx, target, "upagt-*.deb", "upagt")
+	file, err := downloadAsFunc(ctx, target, "upagt-*.deb", "upagt", downloadProgressPrinter(o))
 	if err != nil {
 		return err
 	}
@@ -264,7 +617,7 @@ func installWindowsExe(ctx context.Context, o Opts, url string) error {
 	if o.DryRun {
 		return installDownloadedFunc(ctx, o, "<临时文件>.exe", "exe")
 	}
-	file, err := downloadAsFunc(ctx, target, "upagt-*.exe", windowsUserAgent)
+	file, err := downloadAsFunc(ctx, target, "upagt-*.exe", windowsUserAgent, downloadProgressPrinter(o))
 	if err != nil {
 		return err
 	}
@@ -282,7 +635,7 @@ func installMacDmg(ctx context.Context, o Opts, url string) error {
 	if o.DryRun {
 		return installDownloadedFunc(ctx, o, "<临时文件>.dmg", "dmg")
 	}
-	file, err := downloadAsFunc(ctx, target, "upagt-*.dmg", macUserAgent)
+	file, err := downloadAsFunc(ctx, target, "upagt-*.dmg", macUserAgent, downloadProgressPrinter(o))
 	if err != nil {
 		return err
 	}

@@ -333,7 +333,7 @@ func ensureAptSource(ctx context.Context, o Opts, repo aptRepo) error {
 		fmt.Fprintf(o.Out, "# 源行 %s\n", aptSourceLine(repo, runtimeGOARCH()))
 		return aptSourceUpdate(ctx, o, repo)
 	}
-	keyTmp, err := download(ctx, repo.KeyURL, "upagt-apt-key-*.asc")
+	keyTmp, err := download(ctx, repo.KeyURL, "upagt-apt-key-*.asc", downloadProgressPrinter(o))
 	if err != nil {
 		return fmt.Errorf("下载 apt key 失败: %w", err)
 	}
@@ -422,7 +422,7 @@ func installAptPoolDeb(ctx context.Context, o Opts, url, wantSHA string) error {
 		}
 		return installDownloadedFunc(ctx, o, "<临时文件>.deb", "deb")
 	}
-	file, err := downloadAsFunc(ctx, url, "upagt-*.deb", "upagt")
+	file, err := downloadAsFunc(ctx, url, "upagt-*.deb", "upagt", downloadProgressPrinter(o))
 	if err != nil {
 		return err
 	}

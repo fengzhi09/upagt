@@ -175,7 +175,7 @@ Linux 上三个条目走官方 apt 源:
 
 ## 支持矩阵
 
-当前发布版本 v0.1.8,六个平台各有一个静态编译产物。平台矩阵的唯一权威来源是仓库里的 `agents.json`,下表是它的当前内容。✓ 表示清单声明支持,upagt 会查询并升级;— 表示声明不支持,`status` 与交互界面显示"不支持",不联网也不升级,`upagt all` 跳过且不计入失败,显式点名才报错退出 1。
+当前发布版本 v0.1.9,六个平台各有一个静态编译产物。平台矩阵的唯一权威来源是仓库里的 `agents.json`,下表是它的当前内容。✓ 表示清单声明支持,upagt 会查询并升级;— 表示声明不支持,`status` 与交互界面显示"不支持",不联网也不升级,`upagt all` 跳过且不计入失败,显式点名才报错退出 1。
 
 upagt 总是安装各渠道的最新版本,没有版本可选。要固定版本或换下载地址,用 `--manifest` 里的 `version` 与 `url`。收窄支持范围不需要改代码,改 `agents.json` 即可。
 
@@ -279,6 +279,7 @@ scripts/release.sh v0.1.0
 - v0.1.7 会话闸门:`go vet`、`go test ./...`、`go test -race ./...`、六平台交叉编译;`status` 14 行;`--dry-run all` 成功 12 失败 0 跳过 0,退出码 0。
 - 受限 PATH 下真实模式跑 mcode:被闸门跳过,打印原因与运行中的进程,进程没有被终止,退出码 1。
 - 四个可干预条目的查会话、发提示、判断收尾、终止前重抓、PID 复用校验、排除其它 upagt 实例,全部由假进程表与假命令的单元测试覆盖。
+- v0.1.9 下载:`go vet`、`go test ./...`、`go test -race ./...`、六平台交叉编译;下载用例(正常、nil 静默、停滞超时、206 续传、200 回退、416 完成、416 截断重下、重试用尽、进度节流、进度行格式、校验不符删临时文件)全部用 `httptest` 假接缝;独立验收(mcode 会话)判定有条件通过,提出的 416 缺口已修。
 
 未验证:
 
@@ -296,6 +297,9 @@ scripts/release.sh v0.1.0
 - 向真实会话投递收尾提示:`codex queue`、`orca-ide agent send`、`orca-ide orchestration send`、`claude --resume` 都没有实测,只经过假接缝的单元测试。
 - 真实模式下跑 claude、chatgpt、codex、orca 这四个条目:本机有别的项目在跑 codex 与 claude 会话,ChatGPT 桌面版也在运行,所以没有跑。
 - macOS 的 BSD `script` 语法:只有单元测试覆盖,本机没有 macOS。
+- 下载的停滞超时、重试、续传与进度行只在 `httptest` 假接缝上验证过,没有在真实代理或真实大文件上跑过。
+- 进度行在交互界面的子进度面板里的实际观感没有验证。
+- 416 续传缺口只在假服务端复现并修掉,没有对真实下载源验证过它是否真的会回 416。
 
 已知限制:
 
@@ -329,7 +333,11 @@ scripts/release.sh v0.1.0
 - orca 终端 agent 的消息要求 upagt 能确定发送方终端:官方实现依次试注入的 agent 身份、`ORCA_TERMINAL_HANDLE`、按 cwd 推断唯一活跃终端,都不成立时报 `no_active_sender_terminal`,发送失败,闸门中止、不终止进程。upagt 不伪造发送方句柄,所以从普通 shell 启动、且按 cwd 推断不出唯一活跃终端时,只要 Orca 里有终端 agent,`upagt orca` 就会中止。
 - macOS 装 dmg 用 `hdiutil attach -nobrowse -quiet`,输出为空时会报"hdiutil 没有返回挂载点";本机没有 macOS,这条没验证过。
 - 非交互 `status` 的表头按 rune 计数补空格,中文表头比数据行宽,第二与第三列的表头比数据靠右 4 列与 8 列;交互界面按显示宽度对齐,不受影响。
-- 下载用的是没有超时的 `http.Client`(`downloadAs`),服务器挂住时 upagt 会一直等;只有读索引与清单的 `fetch` 带 60 秒超时。
+- 下载继承环境里的 `https_proxy` 与 `http_proxy`(Go 默认 `ProxyFromEnvironment`)。代理坏掉时按停滞超时报错,**不会**静默绕过代理直连。
+- 停滞阈值固定 30 秒,重试 4 次、退避 2 秒起翻倍;永久性 404 也会重试满 5 次,白等约 30 秒。
+- 进度回调在读循环里同步调用,交互界面积压到 64 行时会阻塞读循环,读循环不再上报活动,30 秒后会被看门狗当成停滞取消。
+- 下载在最后一次进度输出后 1 秒内结束时不再补一行,可能看不到最终大小。
+- 续传被服务器以 200 回退到从头写时,已显示的百分比会跳回 0。
 - apt 源已存在时不再检查 keyring:源行在、但 `/usr/share/keyrings/claude-desktop-archive-keyring.asc` 被删了,upagt 不会补写,`apt-get install` 会因签名校验失败。
 - 索引解析不区分续行:以空格开头的续行只要含冒号就会被当成字段,可能覆盖同名段落里的字段值。
 - 跨渠道的版本串格式不同:comfyui-desktop 在 Linux 的版本来自 apt 索引(带构建后缀),在 macOS 与 Windows 来自 GitHub 的 tag;本机装的是另一条渠道的包时,比较结果可能不准。

@@ -1,0 +1,10 @@
+{
+  "name": "dsh",
+  "desc": "DeepSeek Harness(dsh)",
+  "update": "",
+  "check": "",
+  "uninstall": "sudo npm uninstall -g @deepseek-ai/dsh",
+  "interrupt": "",
+  "config_dir": "~/.dsh",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。配置目录约 3.9G。"
+}

@@ -13,6 +13,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/fengzhi09/upagt/internal/agent"
+	"github.com/fengzhi09/upagt/internal/config"
 	"github.com/fengzhi09/upagt/internal/manifest"
 	"github.com/fengzhi09/upagt/internal/tui"
 )
@@ -27,15 +28,19 @@ const defaultGHProxy = "https://ghfast.top/"
 // options is the parsed command line. status and all are flags, so their order
 // relative to agent names does not matter.
 type options struct {
-	names       []string
-	all         bool
-	status      bool
-	dryRun      bool
-	force       bool
-	ghProxy     string
-	manifestSrc string
-	help        bool
-	version     bool
+	names         []string
+	all           bool
+	status        bool
+	dryRun        bool
+	force         bool
+	ghProxy       string
+	manifestSrc   string
+	help          bool
+	version       bool
+	setting       bool
+	settingArgs   []string
+	uninstall     bool
+	uninstallArgs []string
 }
 
 func usageText() string {
@@ -51,11 +56,22 @@ func usageText() string {
   upagt <name> [<name>...]   升级指定 agent
   upagt status [name...]     非交互表格:当前版本、最新版本、状态
   upagt all status           同上,status 与 all 都是标志位,顺序无关
+  upagt setting list         列出配置的 agent 与开关
+  upagt setting show <name>  显示生效字段及来源
+  upagt setting add <name> [字段参数]   新增或修改 custom 配置
+  upagt setting remove <name>           删除 custom 配置
+  upagt setting enable <name>           启用条目
+  upagt setting disable <name>          关闭条目
+  upagt setting sync [--repo URL] [--dir DIR] [--ref REF]
+                                         从 git 仓库同步 tpls 默认配置
+  upagt uninstall [--no-backup] [--dry-run] [--force] <name> [<name>...]
+                                         卸载 agent,可选备份配置并关闭总配置开关
   upagt --help               显示本帮助
 
 参数:
   --dry-run              只打印将要执行的命令
   --force                跳过会话闸门直接升级，不干预会话也不终止进程
+  --no-backup            卸载时不打包配置目录；与 --dry-run 同用时以 --no-backup 为准，不打印备份计划
   --gh-proxy[=URL]       给 GitHub 下载链接加前缀,默认 https://ghfast.top/
   --manifest <URL|文件>  指定清单,覆盖平台支持、最新版本与下载地址
   --version              显示 upagt 版本
@@ -116,6 +132,14 @@ func parseArgs(args []string) (options, error) {
 			o.status = true
 		case a == "all":
 			o.all = true
+		case a == "setting":
+			o.setting = true
+			o.settingArgs = append(o.settingArgs, args[i+1:]...)
+			i = len(args)
+		case a == "uninstall":
+			o.uninstall = true
+			o.uninstallArgs = append(o.uninstallArgs, args[i+1:]...)
+			i = len(args)
 		case strings.HasPrefix(a, "-"):
 			return o, fmt.Errorf("未知参数: %s", a)
 		default:
@@ -124,6 +148,28 @@ func parseArgs(args []string) (options, error) {
 	}
 	if o.all && len(o.names) > 0 {
 		return o, fmt.Errorf("all 不能与具体 agent 同时使用: %s", strings.Join(o.names, " "))
+	}
+	if o.uninstall {
+		if o.all || o.status {
+			return o, fmt.Errorf("uninstall 不能与 all、status 同时使用")
+		}
+		if len(o.names) > 0 {
+			return o, fmt.Errorf("uninstall 不能与 agent 名称同时使用: %s", strings.Join(o.names, " "))
+		}
+		if o.ghProxy != "" {
+			return o, fmt.Errorf("uninstall 不接受 --gh-proxy")
+		}
+	}
+	if o.setting {
+		if o.all || o.status {
+			return o, fmt.Errorf("setting 不能与 all、status 同时使用")
+		}
+		if len(o.names) > 0 {
+			return o, fmt.Errorf("setting 不能与 agent 名称同时使用: %s", strings.Join(o.names, " "))
+		}
+		if o.dryRun || o.force || o.ghProxy != "" {
+			return o, fmt.Errorf("setting 不接受升级类参数")
+		}
 	}
 	return o, nil
 }
@@ -148,6 +194,18 @@ func run(args []string) int {
 		return 0
 	}
 
+	if o.setting {
+		return runSetting(o.settingArgs)
+	}
+	if o.uninstall {
+		return runUninstall(o.uninstallArgs, o.dryRun, o.force)
+	}
+
+	reg, err := agent.LoadRegistry(config.Root())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取配置失败:", err)
+		return 1
+	}
 	opts := agent.Opts{In: os.Stdin, Out: os.Stdout, DryRun: o.dryRun, Force: o.force, GHProxy: o.ghProxy}
 	m, err := loadManifest(context.Background(), o.manifestSrc)
 	if err != nil {
@@ -157,15 +215,15 @@ func run(args []string) int {
 	opts.Manifest = m
 
 	if o.status {
-		return showStatus(o.names, o.all, opts)
+		return showStatusRegistry(reg, o.names, o.all, opts)
 	}
 	if o.all {
-		return upgradeAll(agent.All, opts)
+		return upgradeAllRegistry(reg, opts)
 	}
 	if len(o.names) == 0 {
-		return runTUI(opts)
+		return runTUIAgents(reg.EnabledAgents(), opts)
 	}
-	return upgrade(o.names, opts)
+	return upgradeNamedRegistry(reg, o.names, opts)
 }
 
 // printBanner writes the first line of the run: the version of upagt and
@@ -254,10 +312,17 @@ func printStatus(agents []agent.Agent, opts agent.Opts) int {
 // manifest rules out on this platform. A skipped agent is not a failure: the
 // user asked for all of them, not for that one by name.
 func upgradeAll(agents []agent.Agent, opts agent.Opts) int {
+	return runAllAgents(agents, nil, opts)
+}
+
+func runAllAgents(agents []agent.Agent, disabled []string, opts agent.Opts) int {
 	if opts.Out == nil {
 		opts.Out = os.Stdout
 	}
 	printBanner(opts.Out)
+	if len(disabled) > 0 {
+		fmt.Fprintf(opts.Out, "跳过 %s:已在总配置中关闭\n", strings.Join(disabled, " "))
+	}
 	supported := make([]agent.Agent, 0, len(agents))
 	var skipped []string
 	for _, a := range agents {
@@ -271,6 +336,55 @@ func upgradeAll(agents []agent.Agent, opts agent.Opts) int {
 		fmt.Fprintf(opts.Out, "跳过 %s:当前平台 %s 不支持\n", strings.Join(skipped, " "), agent.Platform())
 	}
 	return upgradeAgents(supported, opts, true)
+}
+
+func showStatusRegistry(reg *agent.Registry, names []string, all bool, opts agent.Opts) int {
+	var agents []agent.Agent
+	if !all && len(names) > 0 {
+		for _, n := range names {
+			item, ok := reg.Lookup(n)
+			if !ok {
+				unknown(n)
+				return 2
+			}
+			agents = append(agents, item.Agent)
+		}
+	} else {
+		agents = reg.EnabledAgents()
+	}
+	code := printStatus(agents, opts)
+	printMissingHints(os.Stdout, reg)
+	return code
+}
+
+func upgradeAllRegistry(reg *agent.Registry, opts agent.Opts) int {
+	code := runAllAgents(reg.EnabledAgents(), reg.DisabledNames(), opts)
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	printMissingHints(out, reg)
+	return code
+}
+
+func upgradeNamedRegistry(reg *agent.Registry, names []string, opts agent.Opts) int {
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	printBanner(opts.Out)
+	agents := make([]agent.Agent, 0, len(names))
+	for _, n := range names {
+		item, ok := reg.Lookup(n)
+		if !ok {
+			unknown(n)
+			return 2
+		}
+		if !item.Enabled {
+			fmt.Fprintf(opts.Out, "提示:%s 该条目已在总配置中关闭，按名称执行\n", n)
+		}
+		agents = append(agents, item.Agent)
+	}
+	return upgradeAgents(agents, opts, false)
 }
 
 func upgrade(names []string, opts agent.Opts) int {
@@ -350,7 +464,11 @@ func unknown(name string) {
 }
 
 func runTUI(opts agent.Opts) int {
-	p := tea.NewProgram(tui.New(agent.All, opts, tui.Banner(version)))
+	return runTUIAgents(agent.All, opts)
+}
+
+func runTUIAgents(agents []agent.Agent, opts agent.Opts) int {
+	p := tea.NewProgram(tui.New(agents, opts, tui.Banner(version)))
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "界面运行失败:", err)
 		return 1

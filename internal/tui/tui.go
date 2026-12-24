@@ -2,6 +2,7 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/fengzhi09/upagt/internal/agent"
+	"github.com/fengzhi09/upagt/internal/config"
+	"github.com/fengzhi09/upagt/internal/setting"
 )
 
 const (
@@ -231,10 +234,15 @@ type Model struct {
 	spin   spinner.Model
 	cancel context.CancelFunc
 
+	input     string
+	inputOpen bool
+
 	lookup            func(string) (agent.Agent, bool)
 	runUpgrade        func(context.Context, agent.Agent, agent.Opts) error
 	sudoNeedsPassword func() bool
 	execFn            func(tea.ExecCommand, tea.ExecCallback) tea.Cmd
+	runCommand        func([]string, io.Writer, io.Writer) setting.Result
+	reloadAgents      func() ([]agent.Agent, error)
 }
 
 // New builds a model for the given agents. The banner is the title line
@@ -260,6 +268,8 @@ func New(agents []agent.Agent, opts agent.Opts, banner string) Model {
 		runUpgrade:        defaultUpgrade,
 		sudoNeedsPassword: agent.SudoNeedsPassword,
 		execFn:            tea.Exec,
+		runCommand:        setting.Execute,
+		reloadAgents:      reloadEnabledAgents,
 	}
 }
 
@@ -272,6 +282,18 @@ func (m Model) lookupFn() func(string) (agent.Agent, bool) {
 		return m.lookup
 	}
 	return agent.Lookup
+}
+
+// findAgent resolves an upgrade target from the table's current agents, so
+// pure-config entries are found; names outside the table fall back to the
+// built-in registry.
+func (m Model) findAgent(name string) (agent.Agent, bool) {
+	for _, a := range m.agents {
+		if a.Name == name {
+			return a, true
+		}
+	}
+	return m.lookupFn()(name)
 }
 
 // rowSupported reports whether the manifest lets the agent run on the
@@ -311,6 +333,166 @@ func (m Model) execCmdFn() func(tea.ExecCommand, tea.ExecCallback) tea.Cmd {
 	return tea.Exec
 }
 
+func reloadEnabledAgents() ([]agent.Agent, error) {
+	reg, err := agent.LoadRegistry(config.Root())
+	if err != nil {
+		return nil, err
+	}
+	return reg.EnabledAgents(), nil
+}
+
+func (m Model) runCommandFn() func([]string, io.Writer, io.Writer) setting.Result {
+	if m.runCommand != nil {
+		return m.runCommand
+	}
+	return setting.Execute
+}
+
+func (m Model) reloadAgentsFn() func() ([]agent.Agent, error) {
+	if m.reloadAgents != nil {
+		return m.reloadAgents
+	}
+	return reloadEnabledAgents
+}
+
+func (m *Model) openCommandInput() {
+	m.input = "/"
+	m.inputOpen = true
+}
+
+func (m *Model) appendLogText(text string) {
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimRight(sanitizeLine(raw), " \t\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		m.log = append(m.log, line)
+	}
+}
+
+func (m Model) executeSlashCommand(raw string) (tea.Model, tea.Cmd) {
+	line := strings.TrimSpace(raw)
+	line = strings.TrimPrefix(line, "/")
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return m, nil
+	}
+	fields := splitCommandLine(line)
+	if len(fields) == 0 {
+		return m, nil
+	}
+	if fields[0] != "setting" {
+		m.appendLogText("未知命令: /" + fields[0])
+		return m, nil
+	}
+	args := fields[1:]
+	if len(args) == 0 {
+		args = []string{"list"}
+	}
+	var buf bytes.Buffer
+	res := m.runCommandFn()(args, &buf, &buf)
+	m.appendLogText(buf.String())
+	if res.ExitCode == 0 && strings.TrimSpace(buf.String()) == "" {
+		m.appendLogText("✓ setting " + strings.Join(args, " ") + " 完成")
+	}
+	if res.ParseError {
+		m.appendLogText(setting.UsageText())
+	}
+	if res.Changed && res.ExitCode == 0 {
+		agents, err := m.reloadAgentsFn()()
+		if err != nil {
+			m.appendLogText("重新加载配置失败: " + err.Error())
+			return m, nil
+		}
+		added := m.applyAgents(agents)
+		if len(added) > 0 {
+			cmds := make([]tea.Cmd, 0, len(added))
+			for _, a := range added {
+				cmds = append(cmds, m.probe(a))
+			}
+			return m, tea.Batch(cmds...)
+		}
+	}
+	return m, nil
+}
+
+// applyAgents replaces the table with the reloaded enabled agents, keeping
+// the probed state of rows that still exist.
+func (m *Model) applyAgents(agents []agent.Agent) []agent.Agent {
+	oldRows := make(map[string]row, len(m.rows))
+	for _, r := range m.rows {
+		oldRows[r.name] = r
+	}
+	rows := make([]row, 0, len(agents))
+	added := make([]agent.Agent, 0)
+	for _, a := range agents {
+		if old, ok := oldRows[a.Name]; ok {
+			old.desc = a.Desc
+			rows = append(rows, old)
+			continue
+		}
+		rows = append(rows, row{name: a.Name, desc: a.Desc, state: agent.StateUnknown})
+		added = append(added, a)
+	}
+	m.agents = agents
+	m.rows = rows
+	m.pending = len(added)
+	if m.cursor >= len(m.rows) {
+		m.cursor = len(m.rows) - 1
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	return added
+}
+
+// splitCommandLine splits the command input like a shell, honoring single
+// and double quotes.
+func splitCommandLine(s string) []string {
+	var args []string
+	var b strings.Builder
+	var quote rune
+	escaped := false
+	flush := func() {
+		if b.Len() > 0 {
+			args = append(args, b.String())
+			b.Reset()
+		}
+	}
+	for _, r := range s {
+		if escaped {
+			b.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' && quote != '\'' {
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+				continue
+			}
+			b.WriteRune(r)
+			continue
+		}
+		switch r {
+		case '\'', '"':
+			quote = r
+		case ' ', '\t':
+			flush()
+		default:
+			b.WriteRune(r)
+		}
+	}
+	if escaped {
+		b.WriteRune('\\')
+	}
+	flush()
+	return args
+}
+
 // Init starts the spinner and probes every agent concurrently.
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.spin.Tick}
@@ -342,7 +524,7 @@ func (m Model) launchUpgrade(name string) (Model, tea.Cmd) {
 		m.cancel()
 		m.cancel = nil
 	}
-	a, ok := m.lookupFn()(name)
+	a, ok := m.findAgent(name)
 	if !ok {
 		return m, func() tea.Msg {
 			return upgradeMsg{name: name, err: fmt.Errorf("未知 agent: %s", name)}
@@ -411,6 +593,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 	case tea.KeyPressMsg:
+		if m.inputOpen {
+			switch msg.Code {
+			case tea.KeyEscape:
+				m.inputOpen = false
+				m.input = ""
+				return m, nil
+			case tea.KeyEnter:
+				value := m.input
+				m.inputOpen = false
+				m.input = ""
+				return m.executeSlashCommand(value)
+			case tea.KeyBackspace, 8:
+				if len(m.input) > 0 {
+					_, size := utf8.DecodeLastRuneInString(m.input)
+					m.input = m.input[:len(m.input)-size]
+				}
+				return m, nil
+			}
+			if msg.Text != "" {
+				m.input += msg.Text
+			} else if msg.Code >= 0x20 && msg.Code != 0x7f && msg.Code < 0x100 {
+				m.input += string(msg.Code)
+			}
+			return m, nil
+		}
 		if key.Matches(msg, keys.Quit) {
 			if m.cancel != nil {
 				m.cancel()
@@ -419,6 +626,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 		if m.running {
+			return m, nil
+		}
+		if msg.Text == "/" {
+			m.openCommandInput()
 			return m, nil
 		}
 		switch {
@@ -1033,7 +1244,11 @@ func (m Model) View() tea.View {
 	}
 
 	add("")
-	add("↑/↓ 移动   空格 勾选   a 全选可升级   r 重新查询   enter 开始升级   q 退出")
+	if m.inputOpen {
+		add("命令> " + m.input)
+	} else {
+		add("↑/↓ 移动   空格 勾选   a 全选可升级   r 重新查询   enter 开始升级   q 退出")
+	}
 
 	v := tea.NewView(strings.Join(lines, "\n"))
 	v.AltScreen = true

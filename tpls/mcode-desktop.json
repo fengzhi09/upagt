@@ -1,0 +1,10 @@
+{
+  "name": "mcode-desktop",
+  "desc": "MiniMax Code 桌面版(官方 CDN)",
+  "update": "",
+  "check": "",
+  "uninstall": "",
+  "interrupt": "",
+  "config_dir": "",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。uninstall 与 config_dir 字段有意留空：Linux 不支持，macOS/Windows 无官方卸载器，且未确认可安全清理的配置目录。"
+}

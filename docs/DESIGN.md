@@ -31,6 +31,15 @@ upagt/
   internal/agent/apt.go   apt 源、索引解析、Debian 版本比较、pool deb 校验安装
   internal/agent/desktop.go 桌面版共用:最新未知、文件类型校验、运行中检查、MSIX、各平台资产表
   internal/agent/session.go  会话闸门、能力表、进程匹配
+  internal/agent/configured.go  内置、tpls、customs 与总配置的合并、来源标注、纯配置条目
+  internal/agent/uninstall.go   卸载闸门与执行
+  internal/agent/backup_hint.go 升级前打印该条目的备份包
+  internal/config/       总配置与单 agent 配置文件的严格解析、原子写
+  internal/setting/      setting 子命令与 tpls 同步,输出走 io.Writer
+  setting.go             setting 子命令入口
+  sync.go                setting sync 入口
+  uninstall.go           uninstall 子命令:进程闸门、备份、卸载、关闭 enable
+  tpls/                  16 个默认单 agent 配置,setting sync 整体替换
   internal/agent/proctable_linux.go  直读 /proc 的进程表
   internal/agent/proctable_darwin.go 调 ps 的进程表
   internal/agent/proctable_other.go  其余平台的空进程表
@@ -53,6 +62,7 @@ upagt/
 type Opts struct {
     GHProxy  string      // 下载前缀,例如 https://ghfast.top/;为空表示直连
     DryRun   bool        // 只打印将要执行的命令
+    Force    bool        // 跳过整条会话闸门,见「v0.1.10 强制升级开关」
     Manifest *manifest.Manifest
     In       io.Reader   // 子进程 stdin;为 nil 时不接,子进程拿不到按键
     Out      io.Writer   // 进度输出
@@ -72,8 +82,14 @@ type Agent struct {
     Upgrade func(ctx context.Context, o Opts) error               // 升级动作
     Compare func(cur, latest string) State                        // 覆盖默认语义版本比较,给 git 短 sha 用
     Interactive func(ctx context.Context, o Opts) bool             // 升级这个 agent 是否可能在终端上提问
+    Session Session                                                // 会话闸门能力,见「v0.1.7 会话闸门」
+    Uninstall string                                               // 卸载命令,来自配置文件
+    Interrupt string                                               // 中断模板,来自配置文件
+    ConfigDir string                                               // 卸载前备份的目录,来自配置文件
 }
 ```
+
+配置层的数据形状(`config.Settings`、`config.AgentFile`、`agent.Resolved`、`agent.Registry`)见「v0.1.11 配置管理、卸载与 Antigravity」。`Uninstall`、`Interrupt`、`ConfigDir` 三个字段由合并后的配置文件填入,内置条目默认为空。
 
 `aptRepo` 描述一个 upagt 能装包的 apt 源:`URI`、`Suite`、`Component`、`Package`,以及需要 upagt 自己写源时才填的 `KeyURL`、`KeyPath`、`ListPath`、`Fingerprint`。`KeyURL` 为空表示 deb 自己会写源,upagt 不写任何系统文件。`aptEtcDir` 与 `aptKeyringDir` 是包级变量,测试把它们指向临时目录。
 
@@ -94,6 +110,8 @@ upagt                     交互界面
 upagt all                 升级全部 agent
 upagt <name> [<name>...]  升级指定 agent
 upagt status [name...]    非交互表格:名字、当前版本、最新版本、状态
+upagt setting <子命令>     配置管理:list、show、add、remove、enable、disable、sync
+upagt uninstall <name>...  备份配置后卸载指定 agent,并关闭它的 enable
 upagt --help              帮助
 ```
 
@@ -114,6 +132,9 @@ upagt --help              帮助
 - 非交互升级时,每个 agent 在版本行之后打印一行 `动作: <新装|更新|不支持|未知>`;版本查询失败时状态为 `StateUnknown`,仍打印 `动作: 未知`。`upagt all` 跳过清单声明不支持当前平台的条目,打印一行 `跳过 …:当前平台 … 不支持`,跳过不计入失败;显式点名不支持的条目仍被拒绝升级并计入失败,返回 1。
 - 升级走 `UpgradeVerified`:升级后重新探测版本,探测失败或状态不是"已是最新"都算失败;`--dry-run` 不校验。
 - 全部跑完后打印一行汇总 `完成:成功 x 个,失败 y 个`(演练模式是 `演练结束:…`);有失败时先打印 `N 个 agent 失败。` 再打印汇总行并返回 1。
+- `setting` 与升级类参数互斥:同时给 `all`、`status`、具名 agent、`--dry-run`、`--force` 或 `--gh-proxy` 时报错并返回 2。
+- `uninstall` 拒绝 `--gh-proxy`、`all` 与 `status`;全局 `--dry-run` 与 `--force` 会透传成子命令的默认值,子命令里可以再给一次。
+- `setting` 的所有子命令静默接受并忽略 `--manifest`,这是兼容层残留,不要依赖它。
 
 ## 平台支持
 
@@ -244,6 +265,7 @@ Debian 版本比较(`debianState`,三个 apt 条目在 Linux 上用):
   - `r` 重新查询版本。
   - `enter` 开始升级已勾选的 agent,按顺序逐个执行,界面显示每个的进度和结果;结果行带 `[新装]`、`[更新]`、`[不支持]` 或 `[未知]` 动作标签,动作取自该行当前状态(找不到行时为 `未知`)。
   - `q` 或 `ctrl+c` 退出。
+  - `/` 打开命令输入行,输入 `setting …` 回车执行,`Esc` 取消。输入行打开时表格按键全部失效;斜杠命令只接受 `setting`,不触发升级或卸载。
 - 没有勾选任何行时按 `enter` 不做任何事。
 - 不支持的行不能勾选;开始升级时再遇到不支持的已勾选行,清掉勾选并跳过。
 - `a` 键的候选是"可升级",加上"已安装且最新未知"的行。
@@ -308,6 +330,12 @@ curl -fsSL https://gitee.com/fengzhi09/upagt/raw/main/install.sh | sh
 - pool deb 的测试:SHA256 不符中止、索引无 SHA256 时警告、已装版本不旧时跳过。
 - key 指纹的测试:相符才写,不符中止且不写文件;源已存在时不重复写。
 - 桌面版的测试:五个条目在各平台的资产表与清单平台一致、下载文件类型校验、运行中拒绝安装且 `--dry-run` 不拒绝、`all` 跳过不支持的条目且不计入失败。
+- 配置层的测试:严格解析的失败用例、原子写、字段级覆盖、来源标注、未列入条目、纯配置条目。
+- `setting` 的测试:六个子命令的读写与回落、`add` 的回滚、`enable` 与 `disable` 的自动补键、退出码。
+- `setting sync` 的测试:本地 `file://` 仓库的同步、源里删掉的文件随之消失、`customs/` 字节不变、坏文件整体中止、`git` 缺失、来源写回与复用、跳过条目。
+- `uninstall` 的测试:桩命令下的顺序、备份内容与排除规则、同名不覆盖、符号链接根目录、0 个可打包文件、卸载失败不改 enable、进程闸门不终止进程。
+- 备份提示的测试:文件名精确匹配与排序。
+- 界面斜杠命令的测试:输入行、按键隔离、六个子命令、写后重载、斜杠命令不触发升级。
 
 交付前自己跑一遍并贴出结果:
 
@@ -328,8 +356,10 @@ go build -o /tmp/upagt .
 
 ## 不做的事
 
-- 不做卸载、不做安装(除各 agent 升级动作里自带的安装分支)。
-- 不做配置文件;参数与环境变量足够。
+- 不做安装(除各 agent 升级动作里自带的安装分支)。
+- 不删用户配置:卸载只备份,不实现 `--purge`。
+- 不自动恢复备份包,只打印路径与大小。
+- 界面斜杠命令不触发升级或卸载。
 - 不做并发升级:一次只跑一个 agent,便于看日志和失败定位。
 
 ## v0.1.7 会话闸门
@@ -532,4 +562,173 @@ type downloadProgress struct {
 - `Force && !DryRun` 时 `prepareUpgradeFn` 不被调用,测试断言调用次数为 0。
 - 用例:闸门跳过、警告行、`--dry-run` 行为不变、orca 改写与不改写、`--help` 文案、显式点名与 `all` 的传播。
 - 不发真实网络请求,不调用真实 `orca-ide`,不终止任何进程。
+
+## v0.1.11 配置管理、卸载与 Antigravity
+
+### 用户决定
+
+- 所有更新项都能用配置管理。一个总配置只记「有哪些 agent、是否开关、对应哪个配置文件」,每个 agent 一个单独配置文件。
+- 默认配置放 `tpls/`,可以从 git 仓库的指定目录同步;用户自定义放 `customs/`。
+- 卸载只备份不删配置,打印备份包路径与大小,由用户自己决定;不实现 `--purge`。
+- 卸载通过 enable 管理,避免卸载后下次 `all` 又装回来。
+- 支持 Google Antigravity:CLI 叫 `agy`,桌面版叫 `antigravity`。
+- `/setting` 两种入口都要:命令行子命令与交互界面斜杠命令。
+
+### 目录布局
+
+`UPAGT_HOME` 缺省 `~/.upagt`,支持前导 `~`;`UserHomeDir` 失败时回退相对路径 `.upagt`。
+
+```
+$UPAGT_HOME/
+  config.json    总配置
+  tpls/          默认配置,setting sync 整体替换
+  customs/       用户自定义,upagt 只在 add 与 remove 时动它
+  backups/       卸载前的备份包
+```
+
+### 数据形状
+
+```go
+// internal/config
+type Settings struct {
+    Version    int                      `json:"version"`               // 只支持 1
+    TplsSource *TplsSource              `json:"tpls_source,omitempty"` // repo、dir、ref
+    Agents     map[string]SettingsEntry `json:"agents"`                // 键按字典序输出
+}
+
+type SettingsEntry struct {
+    Enabled bool   `json:"enabled"`
+    Config  string `json:"config,omitempty"` // 相对 $UPAGT_HOME,支持 ~ 与绝对路径
+}
+
+type AgentFile struct {
+    Name      string `json:"name"`
+    Desc      string `json:"desc"`
+    Update    string `json:"update"`
+    Check     string `json:"check"`
+    Uninstall string `json:"uninstall"`
+    Interrupt string `json:"interrupt"`
+    ConfigDir string `json:"config_dir"`
+    Note      string `json:"note"`
+}
+```
+
+键序由结构体字段顺序定,写出来是固定的。`AgentFile` 的 `name` 可以省略,非空时必须等于文件名或总配置里的键,不等就报错。`note` 只读,`setting show` 原样展示,命令行没有写它的参数;`setting add` 编辑已有 `customs` 文件时会保留它。
+
+解析一律严格。未知键、坏 JSON、非对象的顶层、不是 `1` 的 `version` 都报错。写入用同目录的 `.upagt-*.tmp` 临时文件加 `rename`,任何一步失败都不落盘。
+
+### 合并顺序
+
+一个条目最终生效的字段按三层取,字段级回落:
+
+1. 覆盖文件:`customs/<name>.json`,或总配置 `config` 显式指定的文件。显式指定的路径优先,并且**替换** `customs/<name>.json`,不是第四层;路径不存在或是目录直接报错。
+2. 模板:`tpls/<name>.json`。
+3. 内置 Go 实现。
+
+`mergeAgentFiles` 逐字段取第一个非空值。内置层只在合并后 `desc`、`check`、`update` 仍为空时才补;`uninstall`、`interrupt`、`config_dir` 直接取合并值,内置不提供。`Sources` 记每个字段来自 `内置`、`模板` 还是 `配置文件`,`setting list` 的来源列与 `setting show` 每行的 `[来源]` 都读它。
+
+### 条目集合
+
+- 总配置存在时以它为准。未列入的名字不出现在 `status`、界面与 `all`,但会打印提示:内置条目一行,`customs` 或 `tpls` 里的文件一行。按名字点名查不到时退出 2。
+- 总配置不存在时集合是 14 个内置条目加上 `tpls/` 与 `customs/` 里的文件名,全部开启,行为与旧版本一致。
+- 关闭的条目不出现在 `status`、界面与 `all`;按名字点名仍执行,并打印一行提示。
+- 纯配置条目(不是内置、又没有 `update`)升级会失败,`setting list` 打印 `警告: 纯配置条目 %s 缺少 update,升级会失败`。
+
+### 中断模板
+
+`interrupt` 非空时**取代**内置会话闸门,`prepareUpgrade` 直接走 `prepareInterrupt`,不再查会话、不发收尾提示、不终止进程。
+
+- 先按 `Session.Patterns` 查进程,没有模式时用条目名本身;查不到进程就打印 `未发现运行中的 %s 进程,跳过中断模板` 并放行。
+- 有进程时执行模板。`--dry-run` 只打印 `$ <命令>`,不执行。
+- 模板失败时打印 `中断模板失败:`、`命令:` 与 stderr 末 5 行,返回包 `ErrAborted` 的错误,这一条中止。
+- 卸载的进程闸门用同一个模板:有同名进程时先跑模板,再查一次。
+
+### setting 子命令
+
+```
+upagt setting list                       表格:名字、开关、来源、配置文件、覆盖字段
+upagt setting show <name>                每个字段的值与来源
+upagt setting add <name> [字段参数]      写 customs/<name>.json 并确保总配置里有它
+upagt setting remove <name>              删 customs/<name>.json,回落到 tpls 或内置
+upagt setting enable <name>              打开开关,未列入的名字自动补键
+upagt setting disable <name>             关闭开关,未列入的名字自动补键
+upagt setting sync [--repo URL] [--dir DIR] [--ref REF]
+```
+
+- `add` 的字段参数是 `--desc`、`--update`、`--check`、`--uninstall`、`--interrupt`、`--config-dir` 与 `--disabled`。至少要给一个字段,只给 `--disabled` 不算。纯配置条目最终没有 `update` 时报 `纯配置条目 %s 必须提供 update`。
+- `add` 先写 `customs/` 再写总配置。总配置写失败时回滚 `customs/`(恢复原文或删掉新文件),回滚也失败时返回合并错误。
+- `remove` 只删 `customs/` 里的文件,总配置里显式写的 `config` 路径不会被它清掉。有模板时打印回落到模板,只有内置时打印回落到内置并保留总配置键,两者都没有时从总配置删键。
+- `enable` 与 `disable` 对未列入但确实存在的名字自动补键;名字哪儿都没有时报 `未知 agent` 并退出 2。
+- 退出码:成功与帮助 0;参数解析错误与未知 agent 2;其它操作错误 1。
+
+### setting sync
+
+- 来源依次取命令行参数、总配置的 `tpls_source`、内置默认(仓库 `https://github.com/fengzhi09/upagt.git`、目录 `tpls`、分支 `main`)。每次成功同步都把生效的 `repo`、`dir`、`ref` 写回总配置,即使全是默认值。
+- 用 `git clone --depth 1 --single-branch --branch <ref>` 浅克隆,`GIT_TERMINAL_PROMPT=0`;`PATH` 里没有 `git` 就报错。
+- 只取源目录顶层的 `*.json` 普通文件。非 `.json`、子目录、符号链接与非普通文件列进 `跳过`。
+- 全部文件先过严格解析,任何一个失败就整体中止,`tpls/` 不变。
+- 校验通过后写进 `root/.upagt-sync-stage-*`,再用 `tpls.old` 把整个 `tpls/` 换掉,最后删旧目录。全程不碰 `customs/`。
+- 总配置不存在时新建它,条目是内置加上替换后 `tpls/` 与 `customs/` 里的全部名字,全部开启;已存在时只给新出现的模板名字补 `enabled: true`,不删旧键。
+- 输出依次是 `repo:`、`dir:`、`ref:`、`commit:`、`新增:`、`更新:`、`删除:`、`跳过:`,然后是每个变化文件里会执行的 `update`、`check`、`uninstall`、`interrupt` 字段,最后一行提醒 `tpls` 里的命令会在升级和卸载时执行。
+- `--dir` 必须是仓库内的相对路径,绝对路径、`.`、`..` 与逃出仓库的路径都拒绝。
+
+### uninstall
+
+```
+upagt uninstall [--no-backup] [--dry-run] [--force] <name> [<name>...]
+```
+
+顺序固定:
+
+1. `uninstall` 命令为空就报错并给补法,不备份。
+2. 进程闸门。有同名进程时先跑中断模板,再查一次;仍有进程就中止,列出 PID 与命令行,不终止任何进程。`--force` 跳过检测与中断模板,并打印一行警告。
+3. 备份,除非 `--no-backup`。
+4. 执行卸载命令。
+5. 成功后把总配置里的 `enabled` 置 `false`,并打印怎么恢复。`--dry-run` 在这一步之前返回,不改 enable。
+
+- 卸载命令失败时保留备份并打印 `已保留备份: <路径>（<字节数>）`,enable 不变。写总配置失败同样保留备份。
+- 不支持 `all`;未知名字退出 2;任何一个名字失败退出 1。多个名字按顺序执行,先解析全部名字。
+- `--no-backup` 与 `--dry-run` 同时给定时以 `--no-backup` 为准,不打印备份计划。
+
+### 备份
+
+- 包名 `backups/<name>-<YYYYMMDD-HHMMSS>.tar.gz`,本地时间。用 `O_EXCL` 创建,同名已存在时依次试 `-2`、`-3`,不覆盖旧包。
+- `config_dir` 为空、不存在或不是目录时打印 `跳过备份: …` 并继续卸载。根路径是符号链接时先解析并打印 `配置目录是符号链接，已解析为 <路径>`;目录内部的符号链接仍然不进包。
+- 只收普通文件。跳过符号链接与非普通文件;目录名命中 31 个黑名单名字(例如 `sessions`、`cache`、`logs`、`.git`、`node_modules`、`skills`、`plugins`、`bin`)时整棵子树不遍历;扩展名 `.sqlite`、`.db`、`.log`、`.wal`、`.shm` 跳过;大于 1 MiB 的文件跳过。
+- 一个可打包的文件都没有时不生成空包,打印 `没有可打包的文件（全部被排除或超过 1 MiB）` 并列出最大的三个被跳过文件,卸载照常继续。
+- 备份完成时打印包路径、打包文件数、压缩包字节数、`config_dir` 总大小、跳过文件数与最大的跳过文件。
+- 升级前(`UpgradeChecked` 里,平台检查之后、闸门与 `--force` 之前)扫描 `backups/`,按条目名精确匹配 `<name>-<时间戳>[-<序号>].tar.gz`,时间戳新的在前,逐个打印 `发现备份包: <路径> (<字节数>)`。只提示,不自动恢复。
+
+### 界面斜杠命令
+
+- 按 `/` 打开输入行,提示符 `命令> `。`Enter` 提交,`Esc` 关闭,`Backspace` 删字符。输入行打开时表格按键全部失效,回车不会启动已勾选行的升级。
+- 首词必须是 `setting`,否则记一行 `未知命令: /<首词>`。`/upgrade` 与 `/uninstall` 因此都被拒绝。空参数等于 `setting list`。
+- 走 `internal/setting` 的同一个 `Execute`,stdout 与 stderr 都收进日志区;成功且没有输出时补一行 `✓ setting <参数> 完成`;解析错误时补上用法。
+- 写操作成功且 `Changed` 为真时重新加载条目,保留旧行的探测状态,只对新增行重新探测;重载失败记一行 `重新加载配置失败: …`。
+- 没有引入 `bubbles/textinput`,输入行自己管字符串,免得改 `go.sum`。
+- 界面按名字查升级目标时先查表格数据源 `m.agents`,找不到再回落到内置 `agent.Lookup`。表格数据源来自配置注册表,所以 `customs/` 里的纯配置条目在界面里也能升级;`/setting` 写操作重载 `m.agents` 之后立即生效,不是快照。
+
+### Antigravity
+
+两个条目都是模板条目,不在内置注册表里,同步 `tpls/` 后才出现。`agents.json` 里 `agy` 声明六个平台,`antigravity` 只声明 `linux/amd64` 与 `linux/arm64`,其余平台 `all` 会跳过。
+
+- `agy`:`check` 是 `agy --version`,`update` 是 `agy update`,`config_dir` 是 `~/.gemini/antigravity-cli`。`update` 子命令来自 `agy --help`,没有实际执行过。
+- `antigravity`:`check` 先读 `~/.config/Antigravity/logs/main.log` 里的 `Starting app (v…)`,读不到再退回 `/opt/Antigravity/resources/app.asar`。**不能跑 `antigravity --version`,它会拉起 IDE。**
+- `antigravity` 的 `update` 按 `uname -m` 选 `linux-x64` 或 `linux-arm` 包,解析官方下载页拿 tarball 地址,解包后先确认可执行文件存在,再 `sudo` 覆盖安装目录。安装目录取 `/opt/Antigravity`,`~/.local/bin/antigravity` 是符号链接时取它的目标目录;`/`、`/usr`、`/opt`、`$HOME` 与空值都判为不安全并中止。没有官方校验和。
+
+### 接缝与测试
+
+- 配置层:严格解析的失败用例、原子写、字段级覆盖、来源标注、未列入条目、纯配置条目。
+- `setting`:六个子命令的读写与回落、`add` 的回滚、`enable` 与 `disable` 的自动补键、退出码。
+- `setting sync`:本地 `file://` 仓库的同步、源里删掉的文件随之消失、`customs/` 字节不变、坏文件整体中止、`git` 缺失、来源写回与复用、跳过条目。
+- `uninstall`:桩命令下的顺序、备份内容与排除规则、同名不覆盖、符号链接根目录、0 个可打包文件、卸载失败不改 enable、进程闸门不终止进程。
+- 备份提示:文件名精确匹配与排序。
+- 界面:输入行、按键隔离、六个子命令、写后重载、斜杠命令不触发升级。
+
+### 不做的事
+
+- 不删用户配置,也不实现 `--purge`。
+- 不自动恢复备份包。
+- 界面斜杠命令不触发升级或卸载。
+- 不校验 `tpls/` 里的命令内容,只做严格字段解析;同步来源必须可信。
 

@@ -1,0 +1,10 @@
+{
+  "name": "chatgpt",
+  "desc": "ChatGPT 桌面版(OpenAI 官方渠道)",
+  "update": "",
+  "check": "",
+  "uninstall": "sudo apt-get remove -y chatgpt",
+  "interrupt": "",
+  "config_dir": "~/.config/Codex",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。配置目录归属是按目录内容推断，未从官方文档证实；apt 源与 keyring 文件不归 dpkg，卸载后可能残留。"
+}

@@ -1,0 +1,10 @@
+{
+  "name": "comfyui",
+  "desc": "ComfyUI(git)",
+  "update": "",
+  "check": "",
+  "uninstall": "",
+  "interrupt": "",
+  "config_dir": "",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。uninstall 与 config_dir 字段有意留空：没有安全的自动卸载命令，删 ~/ComfyUI 会连带删模型、输出与 custom_nodes，需用户手动处理；也没有独立配置目录。"
+}

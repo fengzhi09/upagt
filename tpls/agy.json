@@ -1,0 +1,10 @@
+{
+  "name": "agy",
+  "desc": "Google Antigravity CLI",
+  "update": "agy update",
+  "check": "agy --version",
+  "uninstall": "agy remote-control stop; rm -f \"$HOME/.local/bin/agy\"",
+  "interrupt": "",
+  "config_dir": "~/.gemini/antigravity-cli",
+  "note": "Linux 已核对(本机 1.5.16)，macOS 与 Windows 未验证。update 子命令来自 agy --help，未实际执行过；没有能向运行中会话发指令的 CLI 入口，interrupt 留空；凭据在系统 keyring 里，卸载不会清；agy logout 是 TUI 内的 /logout，没有非交互子命令。"
+}

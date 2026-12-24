@@ -1,0 +1,10 @@
+{
+  "name": "comfyui-desktop",
+  "desc": "Comfy Desktop(Comfy 官方渠道)",
+  "update": "",
+  "check": "",
+  "uninstall": "sudo apt-get remove -y comfyui-desktop-2",
+  "interrupt": "",
+  "config_dir": "",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。config_dir 字段有意留空：未发现用户配置目录；本机该包状态是 half-configured，卸载可能报错。"
+}

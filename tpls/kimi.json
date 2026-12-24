@@ -1,0 +1,10 @@
+{
+  "name": "kimi",
+  "desc": "Kimi Code(Moonshot 官方渠道)",
+  "update": "",
+  "check": "",
+  "uninstall": "sudo npm uninstall -g @moonshot-ai/kimi-code",
+  "interrupt": "",
+  "config_dir": "~/.kimi-code",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。配置目录约 5.4G；agents 是指向 ~/.agents/skills 的符号链接。"
+}

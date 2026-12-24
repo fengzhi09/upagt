@@ -1,0 +1,10 @@
+{
+  "name": "codex",
+  "desc": "Codex(OpenAI 官方渠道)",
+  "update": "",
+  "check": "",
+  "uninstall": "sudo npm uninstall -g @openai/codex",
+  "interrupt": "",
+  "config_dir": "~/.codex",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。配置目录约 13G，备份只收小文件；~/.codex/skills 是指向 ~/.agents/skills 的符号链接。"
+}

@@ -146,6 +146,9 @@ func warnForce(o Opts, a Agent) {
 }
 
 func prepareUpgrade(ctx context.Context, a Agent, o Opts) ([]string, error) {
+	if a.Interrupt != "" {
+		return prepareInterrupt(ctx, a, o)
+	}
 	if o.DryRun {
 		return nil, nil
 	}

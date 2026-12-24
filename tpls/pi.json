@@ -1,0 +1,10 @@
+{
+  "name": "pi",
+  "desc": "Pi(官方 pi.dev/install.sh / pi update)",
+  "update": "",
+  "check": "",
+  "uninstall": "rm -rf \"$HOME/.pi/agent/install\" && rm -f \"$HOME/.local/bin/pi\"",
+  "interrupt": "",
+  "config_dir": "~/.pi/agent",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。官方卸载是重跑 install.sh 在交互菜单选 u，没有非交互参数，这里用等价的手动删除，保留配置与会话。"
+}

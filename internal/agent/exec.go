@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -44,6 +45,29 @@ func run(ctx context.Context, o Opts, name string, args ...string) error {
 	cmd.Stdout = o.Out
 	cmd.Stderr = o.Out
 	return cmd.Run()
+}
+
+// runWithStderr is run for a command whose stderr tail must be reported on
+// failure: it writes both streams to o.Out and returns stderr.
+func runWithStderr(ctx context.Context, o Opts, name string, args ...string) (string, error) {
+	fmt.Fprintf(o.Out, "$ %s %s\n", name, strings.Join(args, " "))
+	if o.DryRun {
+		return "", nil
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	if o.In != nil {
+		cmd.Stdin = o.In
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if stdout.Len() > 0 {
+		o.Out.Write(stdout.Bytes())
+	}
+	if stderr.Len() > 0 {
+		o.Out.Write(stderr.Bytes())
+	}
+	return stderr.String(), err
 }
 
 // runShell prints and executes a shell pipeline.

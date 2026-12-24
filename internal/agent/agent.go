@@ -106,6 +106,10 @@ type Agent struct {
 	// Session says what upagt can do about the sessions of the running
 	// agent. The zero value never stops an upgrade.
 	Session Session
+	// Uninstall, Interrupt and ConfigDir come from the agent's configuration file.
+	Uninstall string
+	Interrupt string
+	ConfigDir string
 }
 
 // All is the registry, ordered by name.
@@ -138,7 +142,7 @@ func Lookup(name string) (Agent, bool) {
 
 // Platform is the manifest spelling of the running platform.
 func Platform() string {
-	return manifest.Platform(runtime.GOOS, runtime.GOARCH)
+	return manifest.Platform(runtimeGOOS(), runtimeGOARCH())
 }
 
 // Supported reports whether the manifest allows this agent on this platform.
@@ -156,9 +160,12 @@ func (a Agent) UpgradeChecked(ctx context.Context, o Opts) error {
 	if !a.Supported(o) {
 		return fmt.Errorf("%s 不支持当前平台 %s", a.Name, Platform())
 	}
+	printBackupHints(a, o)
 	var resume []string
-	if o.Force && !o.DryRun {
-		warnForce(o, a)
+	if o.Force {
+		if !o.DryRun {
+			warnForce(o, a)
+		}
 	} else {
 		var err error
 		resume, err = prepareUpgradeFn(ctx, a, o)

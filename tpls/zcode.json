@@ -1,0 +1,10 @@
+{
+  "name": "zcode",
+  "desc": "ZCode(官方 CDN)",
+  "update": "",
+  "check": "",
+  "uninstall": "sudo apt-get remove -y zcode",
+  "interrupt": "",
+  "config_dir": "~/.zcode",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。配置目录约 967M。"
+}

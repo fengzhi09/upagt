@@ -1,0 +1,10 @@
+{
+  "name": "claude",
+  "desc": "Claude Code(Anthropic 官方渠道)",
+  "update": "",
+  "check": "",
+  "uninstall": "sudo npm uninstall -g @anthropic-ai/claude-code",
+  "interrupt": "",
+  "config_dir": "~/.claude",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。npm 全局前缀 /usr/lib 需要 sudo；~/.claude.json 在配置目录之外，备份覆盖不到。"
+}

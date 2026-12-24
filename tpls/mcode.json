@@ -1,0 +1,10 @@
+{
+  "name": "mcode",
+  "desc": "MiniMax Code(官方 install.sh / mcode update)",
+  "update": "",
+  "check": "",
+  "uninstall": "rm -rf \"$HOME/.minimax-code\"",
+  "interrupt": "",
+  "config_dir": "~/.minimax",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。没有官方卸载命令；只删安装目录，配置与会话保留；安装器写进 shell 配置的 PATH 需手动清理。"
+}

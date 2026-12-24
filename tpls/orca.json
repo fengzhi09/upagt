@@ -1,0 +1,10 @@
+{
+  "name": "orca",
+  "desc": "Orca IDE(GitHub release)",
+  "update": "",
+  "check": "",
+  "uninstall": "sudo apt-get remove -y orca-ide",
+  "interrupt": "",
+  "config_dir": "~/.config/orca",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。卸载后 ~/.local/bin/orca-ide 符号链接可能残留；配置目录约 1.9G。"
+}

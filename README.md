@@ -37,6 +37,8 @@ upagt <name> [<name>...]   升级指定 agent
 upagt status [name...]     非交互表格:当前版本、最新版本、状态
 upagt all status           同上,status 与 all 都是标志位,顺序无关
 upagt --force <name>...    跳过会话闸门直接升级(不终止任何进程)
+upagt setting <子命令>      管理配置:list / show / add / remove / enable / disable / sync
+upagt uninstall <name>...   卸载指定 agent,先备份配置再关闭该条目
 upagt --help               显示帮助
 ```
 
@@ -47,8 +49,9 @@ upagt --help               显示帮助
 | `--gh-proxy[=URL]` | 给 GitHub 下载链接加前缀,默认 `https://ghfast.top/`;只作用于 github.com 的下载地址,zcode 与 mcode 的 CDN 不受影响 |
 | `--manifest <URL 或文件>` | 指定清单,覆盖平台支持、最新版本与下载地址 |
 | `--version` | 显示 upagt 版本 |
+| `--no-backup` | 只用于 `uninstall`:不备份配置。与 `--dry-run` 同用时以 `--no-backup` 为准,不打印备份计划 |
 
-交互界面按键:`↑/↓` 或 `j/k` 移动,`空格` 勾选,`a` 全选可升级,`r` 重新查询,`enter` 开始升级,`q` 退出。
+交互界面按键:`↑/↓` 或 `j/k` 移动,`空格` 勾选,`a` 全选可升级,`r` 重新查询,`enter` 开始升级,`q` 退出。按 `/` 打开命令输入行,`/setting ...` 与命令行同一套解析与执行,输出写进界面日志区;写操作成功后界面重新加载条目。输入行打开时表格按键全部失效,`Esc` 取消。斜杠命令不会触发升级或卸载。
 
 界面是全屏渲染,每一行按终端宽度截断,不折行;终端窄到放不下完整版本号时,两个版本列会收窄(下限 8 列),宽度 49 列及以上时状态列完整可见,更窄时状态列被截断,41 列及以下整列消失;80 列及以上版本列保持 22 列;宽度按显示宽度算(中文与 emoji 占 2 列,组合字符与变体选择符占 0 列)。开始升级后显示两行进度:
 
@@ -65,6 +68,99 @@ upagt kimi codex
 upagt orca --gh-proxy
 upagt --dry-run all
 ```
+
+## 配置管理
+
+upagt 的更新项可以完全由配置管理。配置根目录是 `$UPAGT_HOME`,缺省 `~/.upagt`。
+
+```
+$UPAGT_HOME/
+  config.json           总配置:有哪些 agent、是否开关、对应哪个配置文件
+  tpls/<name>.json      默认配置,可用 upagt setting sync 从 git 仓库同步
+  customs/<name>.json   你自己的配置,优先级高于 tpls
+  backups/              卸载时打的配置压缩包
+```
+
+总配置只记三件事:
+
+```json
+{
+  "version": 1,
+  "tpls_source": {"repo": "https://github.com/fengzhi09/upagt.git", "dir": "tpls", "ref": "main"},
+  "agents": {
+    "codex": {"enabled": true, "config": "customs/codex.json"},
+    "agy": {"enabled": true}
+  }
+}
+```
+
+- 总配置不存在时,条目集合是 14 个内置条目加上 `tpls/` 与 `customs/` 里的文件名,全部开启,行为与旧版本一致。
+- 总配置存在时以它为准:没写进总配置的名字不出现在 `status`、交互界面与 `all` 里,`setting list` 会分两行提示漏掉的内置条目与配置文件条目。
+- `config` 可省略。省略时先找 `customs/<name>.json`,再找 `tpls/<name>.json`。写了就必须存在,相对路径相对 `$UPAGT_HOME`,支持 `~` 与绝对路径。
+
+单 agent 配置文件:
+
+```json
+{
+  "name": "codex",
+  "desc": "OpenAI Codex CLI",
+  "update": "npm i -g @openai/codex@latest",
+  "check": "codex --version",
+  "uninstall": "npm uninstall -g @openai/codex",
+  "interrupt": "",
+  "config_dir": "~/.codex",
+  "note": "只读说明,不参与执行"
+}
+```
+
+字段级覆盖,七个字段都可以省略,省略或空串表示不覆盖:
+
+| 字段 | 作用 | 省略时 |
+|---|---|---|
+| `update` | 升级命令,Unix 走 `sh -c`,Windows 走 `powershell -NoProfile -Command` | 内置条目用内置升级逻辑;纯配置条目报错 |
+| `check` | 当前版本命令,取 stdout 第一个非空行,退出码非 0 视为未安装 | 内置条目用内置探测;纯配置条目版本为空 |
+| `uninstall` | 卸载命令 | 没有卸载命令,`upagt uninstall` 报错并给出补法 |
+| `interrupt` | 升级前的中断模板,检测到同名进程才执行,失败则中止这一条 | 内置条目用内置会话闸门 |
+| `config_dir` | 卸载时备份这个目录 | 不备份 |
+| `desc` | 显示名 | 内置描述或名字 |
+| `note` | 只读说明,`setting show` 打印 | 无 |
+
+`tpls` 与覆盖文件之间也是字段级回落:`tpls/<name>.json` 提供基础字段,`customs/<name>.json`(或总配置 `config` 指定的文件)里非空的字段逐个盖上去。从 tpls 抄一份只改一个字段,其余字段仍然来自模板。
+
+纯配置条目没有最新版本来源,`status` 显示 `最新未知`,`all` 每次都会执行它的 `update`。
+
+### setting
+
+```
+upagt setting list                    列出条目、开关、来源、配置文件、覆盖字段
+upagt setting show <name>             逐字段显示生效值与来源
+upagt setting add <name> [字段参数]    写 customs/<name>.json 并确保总配置里有它
+upagt setting remove <name>           删 customs/<name>.json,回落到 tpls 或内置
+upagt setting enable <name>           开启
+upagt setting disable <name>          关闭
+upagt setting sync [--repo URL] [--dir DIR] [--ref REF]   从 git 仓库同步 tpls
+```
+
+`add` 的字段参数是 `--desc`、`--update`、`--check`、`--uninstall`、`--interrupt`、`--config-dir`、`--disabled`;给了哪个写哪个,没给的保持原值。`enable` 与 `disable` 只改总配置,不写覆盖文件;名字不在总配置里时会补进去,完全未知的名字报错。
+
+`remove`、`show`、`enable`、`disable` 对同一个名字的判定一致:名字在内置注册表、`tpls/<name>.json`、`customs/<name>.json` 与总配置 `agents` 键四处都不存在时,报 `未知 agent: <name>`、退出码 2,并且不写任何文件。`remove` 删掉 `customs/<name>.json` 之后,名字是内置的或者有模板时不改总配置;既无内置也无模板、但总配置里有这个键时删掉该键。
+
+### 同步 tpls
+
+`setting sync` 用 `git` 浅克隆仓库,取指定目录下顶层的 `*.json` 普通文件,跳过子目录、符号链接与非 JSON 文件;全部通过严格解析后整体替换 `tpls/`,不碰 `customs/`。来源依次取命令行参数、总配置的 `tpls_source`、内置默认(仓库 `https://github.com/fengzhi09/upagt.git`、目录 `tpls`、分支 `main`);总配置不存在时会新建并记下来源。输出列出新增、更新、删除的文件与被跳过的条目,以及变化文件里会执行的命令字段,最后提醒 tpls 里的命令会在升级和卸载时执行。
+
+### 卸载与备份
+
+```
+upagt uninstall <name> [<name>...]
+upagt uninstall --no-backup <name> [...]
+```
+
+每个条目依次:进程闸门(有同名进程时先跑中断模板,仍有进程就中止并列出进程,不终止任何进程;`--force` 跳过)→ 备份 → 执行卸载命令 → 把总配置里该条目置为关闭。不支持 `all`。
+
+备份只收 `config_dir` 下 1 MiB 以内的普通文件,跳过符号链接、超过 1 MiB 的文件、`.sqlite`/`.db`/`.log`/`.wal`/`.shm`,以及 `sessions`、`cache`、`logs`、`attachments`、`plugins`、`releases`、`install`、`node_modules` 等目录整棵子树。压缩包写到 `$UPAGT_HOME/backups/<name>-<YYYYMMDD-HHMMSS>.tar.gz`,同名已存在时追加 `-2`、`-3`,不覆盖。**只备份,不删配置**;卸载后打印压缩包路径与大小,配置目录留在原地,由你自己决定怎么处理。
+
+卸载成功后该条目在总配置里变成关闭,`all` 不会再装它,`upagt setting enable <name>` 恢复。按名字点名仍然会执行,并在升级前打印该条目已有的备份包(新的在前),不自动恢复。
 
 ## 支持的 agent
 
@@ -84,6 +180,10 @@ upagt --dry-run all
 | orca | dpkg / Info.plist / 注册表 | GitHub Releases API | 下载对应平台安装包并安装 |
 | pi | `pi --version`,不在 `PATH` 时跑托管标记里的入口 | npm `@earendil-works/pi-coding-agent` | 按安装形态分派:托管安装跑标记里的官方入口加 `update`;npm 安装 `npm install [-g] --prefix <前缀> @earendil-works/pi-coding-agent@latest`;未安装走官方安装脚本 |
 | zcode | dpkg / Info.plist / 注册表 | 官网下载页 | 下载对应平台安装包并安装 |
+| agy(模板条目) | `agy --version` | 没有,显示 `最新未知` | `agy update`;来自 `tpls/agy.json` |
+| antigravity(模板条目) | 先读 `~/.config/Antigravity/logs/main.log` 的 `Starting app (v…)`,再退回 `/opt/Antigravity/resources/app.asar`;**不能跑 `antigravity --version`,它会拉起 IDE** | 没有,显示 `最新未知` | 解析官方下载页,按架构下载 tarball,解包后覆盖安装目录,需要 sudo;来自 `tpls/antigravity.json`,只支持 Linux |
+
+`agy` 与 `antigravity` 不在内置注册表里,同步 tpls 后才出现;`agents.json` 里 `agy` 声明六个平台,`antigravity` 只声明 `linux/amd64` 与 `linux/arm64`,其余平台 `all` 会跳过。
 
 升级输出会在版本行后打印一行 `动作: 新装 / 更新 / 不支持 / 未知`,交互界面的结果行会在结果前标注 `[新装]`、`[更新]`、`[不支持]` 或 `[未知]`。未安装对应 `新装`,已是最新与可升级对应 `更新`,不支持当前平台对应 `不支持`,版本探测失败对应 `未知`。`未知` 只表示版本探测失败,upagt 仍会尝试执行升级动作。`upagt all` 会跳过清单声明不支持当前平台的条目,打印一行 `跳过 …:当前平台 … 不支持`,跳过不算失败;显式点名不支持的条目仍然报错并返回非零。渠道没有最新版本接口时(桌面版在 macOS 与 Windows 上多数如此),`status` 与交互界面显示 `最新未知`,不再显示查询失败;`a` 键会把"已安装且最新未知"的行也算进可勾选范围。
 
@@ -241,6 +341,7 @@ Orca 与 ZCode 的 12 个下载地址已逐一验证可下载。
 - `platforms`:支持的平台列表,写法 `os/arch`。别名容错:`x86_64` 与 `x64` 归一到 `amd64`,`arm_64` 与 `aarch64` 归一到 `arm64`,`macos`、`osx`、`mac` 归一到 `darwin`,`win*` 归一到 `windows`。省略时沿用内置清单里的平台矩阵;内置清单里没有的 agent 省略则视为不限制。
 - `version`:可选,覆盖该 agent 的最新版本号。桌面版也认它,写了就不再查官方索引或清单。
 - `url`:可选,覆盖下载地址,deb、exe、dmg 类 agent 直接用它。桌面版也认它:chatgpt 与 claude-desktop 按当前平台的包类型装这个地址;comfyui-desktop、kimi-desktop 与 mcode-desktop 按地址的扩展名分派,不带扩展名的地址会报"不知道如何安装"。
+- 模板条目也吃 `platforms`:`agy` 六个平台,`antigravity` 只有 `linux/amd64` 与 `linux/arm64`。远端清单没写这两个名字时,合并后仍然保留内置声明。
 
 加载顺序:`--manifest` 或 `UPAGT_MANIFEST` → GitHub raw → Gitee raw → 二进制内置默认。远程清单按字段覆盖内置条目,省略的字段沿用内置值;`UPAGT_MANIFEST_URLS` 可用逗号分隔改默认来源列表。GitHub 与 Gitee 两个仓库上的 `agents.json` 保持一致。
 
@@ -284,6 +385,12 @@ scripts/release.sh v0.1.0
 - 受限 PATH 下真实模式跑 mcode:被闸门跳过,打印原因与运行中的进程,进程没有被终止,退出码 1。
 - 四个可干预条目的查会话、发提示、判断收尾、终止前重抓、PID 复用校验、排除其它 upagt 实例,全部由假进程表与假命令的单元测试覆盖。
 - v0.1.9 下载:`go vet`、`go test ./...`、`go test -race ./...`、六平台交叉编译;下载用例(正常、nil 静默、停滞超时、206 续传、200 回退、416 完成、416 截断重下、重试用尽、进度节流、进度行格式、校验不符删临时文件)全部用 `httptest` 假接缝;独立验收(mcode 会话)判定有条件通过,提出的 416 缺口已修。
+- v0.1.11 配置层:`setting list/show/add/remove/enable/disable`、字段级覆盖、customs 优先 tpls、总配置为准、关闭条目在 `status`/`all`/界面里过滤、严格解析失败不写任何文件、原子写与幂等;四轮独立验收。
+- v0.1.11 `setting sync`:本地 `file://` 仓库同步后与源一致、源里删掉的文件同步后消失、`customs/` 字节不变、坏文件整体中止且 `tpls/` 不变、`git` 缺失报错、来源写回与复用、跳过条目打印。
+- v0.1.11 卸载:桩命令下备份 → 卸载 → 关闭 enable 的顺序;备份包内容与排除规则;同名不覆盖;符号链接 `config_dir` 跟随根路径;卸载失败不改 enable;进程闸门不终止进程。
+- v0.1.11 界面 `/setting`:`tmux` 下输入行、按键隔离、六个子命令、写后重载、斜杠命令不触发升级;`customs/` 里的纯配置条目在界面里勾选回车能真正执行它的 `update`,`/setting add` 之后新条目立刻可升级,`disable` 再 `enable` 的条目仍可升级。
+- v0.1.11 独立验收(mcode MiniMax-M3.1-Flash,advisor off):验收 A(U3b 备份 + 跨单元串联 + 全量回归)16 条全过,判定通过;验收 B(界面 + `setting remove` + 探针)判定有条件通过,提出的 P1(界面无法升级 `customs/` 纯配置条目)与 P2(`setting remove` 凭空写总配置)已修;修完后的 U6 聚焦验收 13 条全过,判定通过,验收者自写的 7 条探针没有发现新问题。
+- Antigravity:`agy --version` 实测 `1.5.16`;`antigravity` 的 check 实测 `2.35.0`;升级命令只验证了页面解析、架构选择与安装目录安全检查。
 
 未验证:
 
@@ -305,6 +412,10 @@ scripts/release.sh v0.1.0
 - 下载的停滞超时、重试、续传与进度行只在 `httptest` 假接缝上验证过,没有在真实代理或真实大文件上跑过。
 - 进度行在交互界面的子进度面板里的实际观感没有验证。
 - 416 续传缺口只在假服务端复现并修掉,没有对真实下载源验证过它是否真的会回 416。
+- `agy update` 没有执行过,只来自 `agy --help` 的子命令列表。
+- `tpls/` 里 16 个条目的真实 `uninstall` 命令都没有执行过,卸载流程只用桩命令验证过。
+- 备份包没有做过恢复,也没有在另一台机器上解包验证。
+- 配置层、`setting sync`、卸载与界面斜杠命令在 Windows 与 macOS 上只经过交叉编译。
 
 已知限制:
 
@@ -352,6 +463,25 @@ scripts/release.sh v0.1.0
 - 跨渠道的版本串格式不同:comfyui-desktop 在 Linux 的版本来自 apt 索引(带构建后缀),在 macOS 与 Windows 来自 GitHub 的 tag;本机装的是另一条渠道的包时,比较结果可能不准。
 - Windows 下载用 `Wget/1.21.4` 作 User-Agent,macOS 用 Safari 的 UA;渠道按 UA 返回别的文件时,类型校验会拒绝安装。
 - 终端高度 14 行及以下时,升级中的视图固定渲染 15 行,底部几行(空行、按键提示行)会被挤掉,跑完后恢复;15 行及以上不溢出,默认 24 行终端不受影响。实测:14 个条目、升级中 5 行输出、2 条结果时,高度 8 到 14 行都渲染 15 行,15 行起刚好不溢出。
+
+- `tpls/` 里的命令会在升级和卸载时执行,同步来源必须可信;upagt 只做严格字段解析,不校验仓库内容。
+- 备份的「配置目录总大小」与「跳过文件数」不含被整棵跳过的目录内部的文件,因为不遍历那些子树,数字偏小。
+- 备份只覆盖 `config_dir`;像 `~/.claude.json` 这种在目录之外的凭据不在包里。
+- 纯配置条目没有最新版本来源,`all` 每次都会执行它的 `update`。
+- `interrupt` 模板只在检测到同名进程时执行;`--force` 跳过它,`--force --dry-run` 也不打印它。
+- `setting remove` 只删 `customs/` 里的文件;总配置里显式写的 `config` 路径不会被它清掉。
+- `antigravity` 的升级命令只适用于 Linux,没有校验和,会先删掉旧安装目录再拷新版本。
+- 同步切换 `tpls/` 后才写总配置;写总配置失败时 `tpls/` 已更新,总配置保持旧值。
+- `setting` 的所有子命令静默接受并忽略 `--manifest`;`setting` 不用清单,不要依赖这个参数。
+- `setting sync` 的 `来源: 默认仓库` 一行在 `repo`、`dir`、`ref` 任一仍是默认值时都会打印,即使仓库地址已经自定义。
+- 第一次写总配置(`setting add`、`setting sync`、`setting enable`、`setting disable`)会把当时全部内置条目固化进总配置并全部开启。之后新版本新增的内置条目不会自动出现,要用 `setting enable <name>` 纳入。
+- 界面把 `setting` 的 stdout 与 stderr 合并进同一个日志区,界面上看不到退出码,只能靠文本区分错误;命令行两者分离。
+- 同名备份包已存在时另存为 `-2`、`-3`,输出里不说明,用户可能以为备份没做成。
+- 一个可打包的文件都没有时卸载命令照常执行,用户没有可回滚的包;输出有提示,但这条路径失败时不会打印「已保留备份」。
+- `uninstall` 命令为空这类配置缺失返回退出码 1,与「卸载命令跑失败」同一个码,脚本分不开。
+- `internal/setting` 包本身没有单元测试,只被根目录 `setting_test.go` 通过包装层间接覆盖。
+- 没有 `check` 命令的纯配置条目在界面里按 `a`(全选可升级)选不中,只能用空格勾选;`a` 的候选要求当前版本非空。
+- 纯配置条目没有最新版本来源,界面结果行与命令行的动作标签都是 `[未知]` / `动作: 未知`,即使升级成功。
 
 ## License
 

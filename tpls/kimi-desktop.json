@@ -1,0 +1,10 @@
+{
+  "name": "kimi-desktop",
+  "desc": "Kimi Code 桌面端(官方 CDN)",
+  "update": "",
+  "check": "",
+  "uninstall": "sudo apt-get remove -y kimi-code-app",
+  "interrupt": "",
+  "config_dir": "",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。config_dir 字段有意留空：未发现可确认的用户配置目录，不猜测路径；本机未安装，包名未实测。"
+}

@@ -331,10 +331,43 @@ func TestRegistryMatchesManifest(t *testing.T) {
 			t.Errorf("注册表里的 %s 在 agents.json 里没有条目", a.Name)
 		}
 	}
+	tplOnly := map[string]bool{"agy": true, "antigravity": true}
 	for name := range m.Agents {
-		if _, ok := Lookup(name); !ok {
+		if _, ok := Lookup(name); !ok && !tplOnly[name] {
 			t.Errorf("agents.json 里的 %s 在注册表里没有条目", name)
 		}
+	}
+}
+
+func TestTemplateOnlyAgentsPlatforms(t *testing.T) {
+	m := readManifestFile(t)
+	six := []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"}
+	for _, p := range six {
+		if ok, known := m.Supports("agy", p); !ok || !known {
+			t.Errorf("agy 在 %s 上应当支持,实际 %v %v", p, ok, known)
+		}
+	}
+	if len(m.Agents["antigravity"].Platforms) != 2 {
+		t.Fatalf("antigravity 应只列 2 个平台,实际 %v", m.Agents["antigravity"].Platforms)
+	}
+	for _, p := range []string{"linux/amd64", "linux/arm64"} {
+		if ok, _ := m.Supports("antigravity", p); !ok {
+			t.Errorf("antigravity 在 %s 上应当支持", p)
+		}
+	}
+	for _, p := range []string{"darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"} {
+		if ok, _ := m.Supports("antigravity", p); ok {
+			t.Errorf("antigravity 在 %s 上应当不支持", p)
+		}
+	}
+	a := Agent{Name: "antigravity"}
+	swapPlatform(t, "darwin", "arm64")
+	if a.Supported(Opts{Manifest: m}) {
+		t.Fatal("模拟 darwin/arm64 时 antigravity 应判为不支持")
+	}
+	swapPlatform(t, "linux", "arm64")
+	if !a.Supported(Opts{Manifest: m}) {
+		t.Fatal("linux/arm64 上 antigravity 应判为支持")
 	}
 }
 

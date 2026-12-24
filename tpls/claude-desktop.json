@@ -1,0 +1,10 @@
+{
+  "name": "claude-desktop",
+  "desc": "Claude Desktop(Anthropic 官方渠道)",
+  "update": "",
+  "check": "",
+  "uninstall": "sudo apt-get remove -y claude-desktop",
+  "interrupt": "",
+  "config_dir": "~/.config/Claude",
+  "note": "Linux 已核对，macOS 与 Windows 未验证。apt 源与 keyring 文件不归 dpkg，卸载后可能残留。"
+}

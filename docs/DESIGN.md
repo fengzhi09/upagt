@@ -746,4 +746,6 @@ upagt uninstall [--no-backup] [--dry-run] [--force] <name> [<name>...]
 - `Interactive`:arm64 只在「非演练、CLI 落后或探测不出、且 `SudoNeedsPassword()`」时为真;amd64 仍是 `desktopNeedsTerminal(o)`。arm64 的最新版本探测带 3 秒限时,断网时界面不会卡到 60 秒;`kimiCLICurrent` 与 `Upgrade` 的探测不设限时。
 - `agents.json`:`kimi-desktop` 的 `platforms` 加 `linux/arm64`。`tpls/kimi-desktop.json` 的 `update` 与 `check` 保持空,`uninstall` 先判 `uname -s` 为 Linux 再按 `uname -m` 分支:amd64 走 `sudo apt-get remove -y kimi-code-app`,arm64 删三个套壳文件,其余架构报错退出。
 - 接缝与测试:`kimiDesktopCLILatestURL`、`kimiDesktopNow`、`kimiDesktopSudoNeedsPassword`、`kimiCLIUpgrade` 都可替换;测试用临时 `HOME` 与桩 `kimi`,不写本机文件,不跑 npm 或 sudo。
+- 套壳脚本的 Chrome 参数:`--app=<url>`、`--class=KimiCode`、`--user-data-dir="$STATE_DIR/chrome-profile"`、`--no-first-run`、`--no-default-browser-check`。独立配置目录让脚本在 Chrome 已在运行时也开出自己的实例,`--class` 才生效;目录留在状态目录里,卸载时保留,`tpls/kimi-desktop.json` 的 `note` 已写明。
+- 真机实测(2026-12-24,报告 `/tmp/accept-upagt-real-arm64.md`):升级(内容相同走「未变」)、卸载(临时 `UPAGT_HOME` 加 `setting sync` 提供卸载命令)、新装(三个「新建」)、内容不同时的备份加覆盖与 `kimi web` 套壳都真实跑通。实测发现 Chrome 已在运行时 `--class=KimiCode` 不生效,窗口 `WM_CLASS` 是 `("127.0.0.1", "Google-chrome")`;按上一条传独立 `--user-data-dir` 后,实测 `WM_CLASS` 变成 `("127.0.0.1", "KimiCode")`。CLI 落后时的 sudo 升级、清单 `url` 与 `version` 被忽略的提示、断网都没有在真机上触发。
 

@@ -392,23 +392,25 @@ scripts/release.sh v0.1.0
 - v0.1.11 独立验收(mcode MiniMax-M3.1-Flash,advisor off):验收 A(U3b 备份 + 跨单元串联 + 全量回归)16 条全过,判定通过;验收 B(界面 + `setting remove` + 探针)判定有条件通过,提出的 P1(界面无法升级 `customs/` 纯配置条目)与 P2(`setting remove` 凭空写总配置)已修;修完后的 U6 聚焦验收 13 条全过,判定通过,验收者自写的 7 条探针没有发现新问题。
 - Antigravity:`agy --version` 实测 `1.5.16`;`antigravity` 的 check 实测 `2.35.0`;升级命令只验证了页面解析、架构选择与安装目录安全检查。
 - kimi-desktop 的 `linux/arm64` 套壳分支:`gofmt`、`go vet`、`go test ./...`、`go test -race ./...`、六平台交叉编译全绿;arm64 的当前版本探测、最新版本、演练不写文件、备份命名与 `-2`/`-3`、内容相同不备份、清单 `url` 被忽略、CLI 落后时复用 `kimi` 的升级链路、CLI 已是最新时跳过,全部由单元测试覆盖;嵌入脚本过 `bash -n`。
+- kimi-desktop 的 `linux/arm64` 套壳修法(2026-12-24):脚本给 Chrome 传独立 `--user-data-dir` 后,真实升级触发了「备份成 `.bak-<时间戳>` 再原子覆盖」这条路径(备份 `kimi-code-app.sh.bak-20261224-230300` 与原文件逐字节一致),覆盖后的脚本开出的窗口 `WM_CLASS` 是 `("127.0.0.1", "KimiCode")`,`wmctrl -lx` 显示 `127.0.0.1.KimiCode`;独立 Chrome 实例在窗口关闭后自行退出,真实状态目录没有被写。
+- kimi-desktop 的 `linux/arm64` 真机实测(2026-12-24,报告 `/tmp/accept-upagt-real-arm64.md`):用 `e3b6372` 的本机构建替换 `~/.local/bin/upagt` 后,真实升级(`2.11.0 → 2.11.0`,三个文件「未变」、无备份、无 sudo、升级后校验成功、退出码 0)、真实卸载(临时 `UPAGT_HOME` 加 `setting sync` 提供卸载命令,`rm -f` 删掉三个文件,`enabled` 置 false,退出码 0)、新装(三个「新建」,与手工备份逐字节一致,退出码 0)与 `kimi web` 套壳(3 秒内 `127.0.0.1:58660` 监听,Chrome 开出窗口,带 token 的 `/api/v1/meta` 返回 200、不带 token 返回 401)都跑通,清理后本机内容回到实测前。
 
 未验证:
 
 - Windows 与 macOS 上的实际安装路径:NSIS 静默安装、dmg 挂载拷贝、注册表与 Info.plist 读版本。
-- 任何真实升级动作,本机只跑过 `--dry-run`。
+- 除 kimi-desktop 的 `linux/arm64` 之外,其它条目的真实升级动作本机只跑过 `--dry-run`;台账记的 2026-12-24 四次真实升级来源不在本次会话内,没有核对过。
 - pi 在 Windows 上的 npm 分支与 `install.ps1` 分支只经过编译与单元测试。
 - mcode 在 Windows 未安装时走 `install.ps1` 的分支只经过交叉编译,未在 Windows 上运行。
 - 真实 `sudo` 密码输入下的终端接管:本机 `sudo -n true` 退出码 0,不需要密码,这条分支没跑到。
 - 真实 `mcode update` 与 pi 官方安装脚本的交互接管:只在假 agent 上验证过。
-- 升级后版本校验在真实升级上的表现:本机真实 agent 只跑过 `--dry-run`。
+- 升级后版本校验在真实升级上的表现:只有 kimi-desktop 的 `linux/arm64` 真实跑过(校验成功);其它条目只跑过 `--dry-run`。
 - 五个桌面版在 macOS 与 Windows 上的真实安装:只经过交叉编译与单元测试。
 - claude.ai 的 macOS 与 Windows redirect 地址从本机返回 403,这条链路无法在本机验证;错误信息里写了官方下载页 `https://claude.ai/download`。
 - 写 apt 源与 keyring、gpg 指纹校验、真实 pool deb 的下载与 SHA256 校验:本机只跑过 `--dry-run` 与单元测试,没有用 sudo 写 `/etc/apt`。
 - mcode-desktop 在本机 linux/arm64 属于"不支持",它的安装路径只经过单元测试。
-- kimi-desktop 的 linux/arm64 分支没有真实执行过:套壳文件没有写进本机,CLI 升级与卸载都没跑,只跑过单元测试、`--dry-run` 与只读的 `status`。
+- kimi-desktop 的 `linux/arm64` 真机实测没有覆盖的分支:CLI 落后时顺带升级 Kimi CLI(本机 2.11.0 已是最新,没有触发 sudo)、清单 `url` 与 `version` 被忽略的提示(远程清单的 `kimi-desktop` 没有这两个字段)、页面渲染(没有截图,只验证了服务、接口与窗口存在)、备份文件名冲突时的 `-2`/`-3` 后缀。
 - kimi-desktop 在 linux/arm64 上断网时(推断,未实测):升级会写好套壳文件并打印「无法判断」,但升级后的版本校验会因探测失败报 `升级后版本探测失败`。
-- kimi-desktop 的 arm64 卸载会删掉图标文件;本机图标与内置内容相同时升级不会备份它,卸载后只能从仓库的 `internal/agent/assets/` 找回。
+- kimi-desktop 的 arm64 卸载会删掉图标文件;本机图标与内置内容相同时升级不会备份它,卸载后只能从仓库的 `internal/agent/assets/` 找回。2026-12-24 实测时手工备份在 `~/.local/share/upagt-kimi-shell-backup-20261224-223029`,upagt 自身仍然不做这个备份。
 - 向真实会话投递收尾提示:`codex queue`、`orca-ide agent send`、`orca-ide orchestration send`、`claude --resume` 都没有实测,只经过假接缝的单元测试。
 - 真实模式下跑 claude、chatgpt、codex、orca 这四个条目:本机有别的项目在跑 codex 与 claude 会话,ChatGPT 桌面版也在运行,所以没有跑。
 - macOS 的 BSD `script` 语法:只有单元测试覆盖,本机没有 macOS。
@@ -417,7 +419,7 @@ scripts/release.sh v0.1.0
 - 进度行在交互界面的子进度面板里的实际观感没有验证。
 - 416 续传缺口只在假服务端复现并修掉,没有对真实下载源验证过它是否真的会回 416。
 - `agy update` 没有执行过,只来自 `agy --help` 的子命令列表。
-- `tpls/` 里 16 个条目的真实 `uninstall` 命令都没有执行过,卸载流程只用桩命令验证过。
+- `tpls/` 里 16 个条目中只有 `kimi-desktop` 的 `uninstall` 真实执行过(linux/arm64,临时 `UPAGT_HOME`),其余 15 个没有执行过;卸载流程的备份与闸门部分只用桩命令验证过。
 - 备份包没有做过恢复,也没有在另一台机器上解包验证。
 - 配置层、`setting sync`、卸载与界面斜杠命令在 Windows 与 macOS 上只经过交叉编译。
 
@@ -486,6 +488,9 @@ scripts/release.sh v0.1.0
 - `internal/setting` 包本身没有单元测试,只被根目录 `setting_test.go` 通过包装层间接覆盖。
 - 没有 `check` 命令的纯配置条目在界面里按 `a`(全选可升级)选不中,只能用空格勾选;`a` 的候选要求当前版本非空。
 - 纯配置条目没有最新版本来源,界面结果行与命令行的动作标签都是 `[未知]` / `动作: 未知`,即使升级成功。
+- kimi-desktop 的 `linux/arm64` 套壳给 Chrome 传独立 `--user-data-dir`(`$STATE_DIR/chrome-profile`),让 `--class=KimiCode` 在 Chrome 已在运行时也生效(2026-12-24 实测,窗口 `WM_CLASS` 从 `("127.0.0.1", "Google-chrome")` 变成 `("127.0.0.1", "KimiCode")`)。代价是这个独立配置目录留在状态目录里,实测首启 5.5–8.1 MB、加载 Kimi web UI 后约 19 MB,卸载时不清;`WM_CLASS` 的第一个串仍是 `127.0.0.1`,`StartupWMClass=KimiCode` 匹配的是第二个串。窗口标题带当前会话名。
+- kimi-desktop 的 `linux/arm64` 新建套壳文件用固定模式(脚本 0755、desktop 与图标 0644),不保留原文件的权限;实测里原文件是 775/664,新装后变成 755/644。内容相同时走「未变」,不动权限。
+- kimi-desktop 套壳的独立 Chrome 配置目录会把带 token 的 URL 写进浏览器历史(`Default/History`、`Default/Sessions`),卸载时不清;状态目录里的 `url` 文件权限是 664,同机其他用户可读。点一次图标会拉起一整套独立 Chrome(实测 12–25 个进程),关闭窗口后 10 秒内自行退出。
 
 ## License
 

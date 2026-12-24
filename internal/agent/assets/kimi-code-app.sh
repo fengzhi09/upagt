@@ -17,6 +17,7 @@ port_alive() {
 open_app() {
   if command -v google-chrome >/dev/null 2>&1; then
     google-chrome --app="$1" --class="$APP_CLASS" \
+      --user-data-dir="$STATE_DIR/chrome-profile" \
       --no-first-run --no-default-browser-check >/dev/null 2>&1 &
   else
     xdg-open "$1" >/dev/null 2>&1 &

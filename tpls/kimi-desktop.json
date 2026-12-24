@@ -3,8 +3,8 @@
   "desc": "Kimi Code 桌面端(官方 CDN)",
   "update": "",
   "check": "",
-  "uninstall": "sudo apt-get remove -y kimi-code-app",
+  "uninstall": "[ \"$(uname -s)\" = Linux ] || { echo \"该卸载命令只适用于 Linux\" >&2; exit 1; }\narch=$(uname -m) || exit 1\ncase \"$arch\" in\n  x86_64|amd64) sudo apt-get remove -y kimi-code-app ;;\n  aarch64|arm64) rm -f \"$HOME/.local/bin/kimi-code-app.sh\" \"$HOME/.local/share/applications/kimi-code-app.desktop\" \"$HOME/.local/share/icons/kimi-code.svg\" ;;\n  *) echo \"不支持的架构: $arch\" >&2; exit 1 ;;\nesac",
   "interrupt": "",
   "config_dir": "",
-  "note": "Linux 已核对，macOS 与 Windows 未验证。config_dir 字段有意留空：未发现可确认的用户配置目录，不猜测路径；本机未安装，包名未实测。"
+  "note": "config_dir 字段有意留空：未发现可确认的用户配置目录，不猜测路径。arm64 走 Kimi CLI 的 web UI 套壳，当前版本与最新版本都取 Kimi CLI；amd64 走官方 deb；清单里的 url 在 arm64 会被忽略。arm64 升级在 CLI 落后时会顺带升级 CLI，需要 sudo。卸载命令只适用于 Linux；状态目录 ${XDG_STATE_HOME:-~/.local/state}/kimi-code-app 卸载时保留。macOS 与 Windows 未验证。"
 }

@@ -75,7 +75,7 @@
 - 干预：有条件。本地 server（`kimi web`/`kimi rc`）在跑时可调 REST `POST /api/v1/sessions/{id}/prompts`（`delivery: queue|steer`）、`:steer`、`:cancel`、`:continue`、`:wait`；需 bearer token（`~/.kimi-code/server.token`）；持锁会话返 `40931 session locked by another process`。
 - ACP：`kimi acp` 声明 `loadSession: true`、`sessionCapabilities.resume`、`session/list`、`session/fork`；`session/resume` 按 id 附着且不回放历史。
 - 恢复：`kimi --session <id>`（别名 `-S`，隐藏 `-r/--resume`）、`kimi --continue`、`kimi session list --json`。
-- kimi-desktop：官方 Linux 仅 x86_64，本机 arm64 装不了；`https://code.kimi.com/kimi-code/desktop/` 当前 404。本机 `~/.local/share/applications/kimi-code-app.desktop` 是自建的 `kimi web` Chrome 窗口包装，不是官方桌面端，不能据此判定已安装。
+- kimi-desktop：官方 Linux 仅 x86_64，本机 arm64 装不了；`https://code.kimi.com/kimi-code/desktop/` 当前 404。本机 `~/.local/share/applications/kimi-code-app.desktop` 是自建的 `kimi web` Chrome 窗口包装，不是官方桌面端。upagt 现在在 `linux/arm64` 上把这个套壳当作 kimi-desktop 管理（写脚本、desktop 文件与图标，当前版本与最新版本取 Kimi CLI），不做运行检测；它没有会话闸门，升级 CLI 时走 `kimi` 条目自己的闸门。
 - 证据：https://moonshotai.github.io/kimi-code/en/reference/kimi-acp.md 、https://moonshotai.github.io/kimi-code/en/guides/sessions.md 、https://moonshotai.github.io/kimi-code/en/configuration/data-locations.md 、https://www.kimi.com/code/docs/en/kimi-code-desktop/project-and-session-management.html 。
 
 ### mcode（本机 0.8.8）与 mcode-desktop（本机无 Linux 构建）
@@ -121,11 +121,11 @@
 4. kimi：持锁会话的 ACP 与 REST 行为；桌面端实例 token 的获取方式。
 5. orca：`orchestration send`（`--type question`）对运行中终端 agent 的实测，以及不带 `--from` 时能否发出；面板 Resume 是否有 CLI 等价物。
 6. dsh、pi、mcode：进程→会话 id 映射在有运行进程时的实测（当前无运行进程）。
-7. kimi-desktop、mcode-desktop：桌面进程名与桌面 data dir 路径（本机装不了）。
+7. kimi-desktop、mcode-desktop：官方桌面进程名与桌面 data dir 路径（本机装不了）。kimi-desktop 在 arm64 上的套壳不做运行检测，没有这一项。
 
 ## upagt 现状与差距
 
-- 现有运行检测只覆盖五个桌面版（`refuseIfRunning`：chatgpt、claude-desktop、comfyui-desktop、kimi-desktop、mcode-desktop）；orca 只打印一行提示；zcode 与全部 CLI 条目没有运行检测。
+- 现有运行检测只覆盖五个桌面版（`refuseIfRunning`：chatgpt、claude-desktop、comfyui-desktop、kimi-desktop、mcode-desktop）；orca 只打印一行提示；zcode 与全部 CLI 条目没有运行检测。kimi-desktop 在 `linux/arm64` 上装的是套壳文件，没有可检测的进程。
 - upagt 归为 CLI 的 orca 与 zcode 实际是桌面应用，会话处理方式与 CLI 不同。
 - 现有 `refuseIfRunning` 是"检测到在跑就拒绝升级"，v0.1.7 要换成"查会话 → 能干预则干预 → 终止 → 恢复，不能则说明并跳过"。
 - 终止动作与会话读写都要做成可替换接缝，测试里不得真的终止本机进程。

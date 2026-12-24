@@ -366,6 +366,11 @@ func WriteAgentFile(path string, a AgentFile) error {
 // AtomicWrite writes data to a temporary file in the destination directory and
 // renames it into place.
 func AtomicWrite(path string, data []byte) error {
+	return AtomicWriteMode(path, data, 0o644)
+}
+
+// AtomicWriteMode is AtomicWrite with an explicit file mode.
+func AtomicWriteMode(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("创建目录 %s 失败: %w", dir, err)
@@ -382,7 +387,7 @@ func AtomicWrite(path string, data []byte) error {
 			os.Remove(tmp)
 		}
 	}()
-	if err := f.Chmod(0o644); err != nil {
+	if err := f.Chmod(mode); err != nil {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {

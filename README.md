@@ -174,7 +174,7 @@ upagt uninstall --no-backup <name> [...]
 | comfyui-desktop | Linux `dpkg-query` 包 `comfyui-desktop-2`;macOS Info.plist `Comfy Desktop`;Windows 注册表 | Linux:apt 索引;macOS 与 Windows:GitHub release 的 `tag_name` | Linux:装 apt 源里的 pool deb;macOS 与 Windows:从 ToDesktop 下载对应平台的文件 |
 | dsh | `dsh --version` | npm `@deepseek-ai/dsh` | `npm install -g @deepseek-ai/dsh@latest` |
 | kimi | `kimi --version` | npm `@moonshot-ai/kimi-code` | `npm install -g @moonshot-ai/kimi-code@latest` |
-| kimi-desktop | Linux `dpkg-query` 包 `kimi-code-app`;macOS Info.plist `Kimi Code`;Windows 注册表 | `code.kimi.com` 的 electron-builder 清单 `latest-linux.yml` / `latest-mac.yml` / `latest.yml` | 下载 `code.kimi.com` 的 deb、dmg、exe 并安装 |
+| kimi-desktop | linux/arm64:套壳脚本与 desktop 文件都在时取 `kimi --version`;其余平台 Linux `dpkg-query` 包 `kimi-code-app`、macOS Info.plist `Kimi Code`、Windows 注册表 | linux/arm64:`code.kimi.com/kimi-code/latest`;其余平台 `code.kimi.com` 的 electron-builder 清单 `latest-linux.yml` / `latest-mac.yml` / `latest.yml` | linux/arm64:写 web UI 套壳的脚本、desktop 文件与图标,CLI 落后时顺带升级 Kimi CLI;其余平台下载 `code.kimi.com` 的 deb、dmg、exe 并安装 |
 | mcode | `mcode --version` | npm `@minimax-ai/code` | `mcode update`;未安装在 Windows 走 `install.ps1`,其它平台走 `install.sh` |
 | mcode-desktop | Linux `dpkg-query` 包 `minimax-code-desktop`;macOS Info.plist `MiniMax Code`;Windows 注册表 | `filecdn.minimax.chat` 的 `latest-mac.yml` / `latest.yml` | 按版本号拼 `filecdn.minimax.chat` 的 dmg、exe 并安装 |
 | orca | dpkg / Info.plist / 注册表 | GitHub Releases API | 下载对应平台安装包并安装 |
@@ -218,7 +218,7 @@ pi 的 `sudo` 规则与其它 npm 类 agent 不同:其它 agent 一律带 `sudo`
 |---|---|---|
 | 可干预且可恢复 | 查会话、发收尾提示、等收尾、终止、升级、打印恢复命令 | claude、chatgpt、codex、orca |
 | 只能恢复 | 跳过升级,打印原因与运行中的进程,不终止 | dsh、kimi、mcode、pi、zcode |
-| 没有会话入口 | 同上 | claude-desktop、comfyui、comfyui-desktop、kimi-desktop、mcode-desktop |
+| 没有会话入口 | 同上 | claude-desktop、comfyui、comfyui-desktop、kimi-desktop(linux/arm64 上不做运行检测)、mcode-desktop |
 
 可干预条目的流程:
 
@@ -316,7 +316,7 @@ Orca 与 ZCode 的 12 个下载地址已逐一验证可下载。
 | chatgpt | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | apt 源 | dmg | MSIX |
 | claude-desktop | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | apt 源,upagt 写 keyring 与源 | dmg | exe |
 | comfyui-desktop | ✓ | ✓ | — | ✓ | ✓ | ✓ | apt 源 | dmg | exe |
-| kimi-desktop | ✓ | — | ✓ | ✓ | ✓ | — | 下载 deb 后用 apt 装 | dmg | exe |
+| kimi-desktop | ✓ | ✓ | ✓ | ✓ | ✓ | — | amd64 下载 deb 后用 apt 装;arm64 写 web UI 套壳 | dmg | exe |
 | mcode-desktop | — | — | ✓ | ✓ | ✓ | ✓ | 没有 Linux 版 | dmg | exe |
 
 桌面版在 macOS 与 Windows 上多数没有可查询的最新版本接口,状态显示"最新未知"。
@@ -339,8 +339,8 @@ Orca 与 ZCode 的 12 个下载地址已逐一验证可下载。
 ```
 
 - `platforms`:支持的平台列表,写法 `os/arch`。别名容错:`x86_64` 与 `x64` 归一到 `amd64`,`arm_64` 与 `aarch64` 归一到 `arm64`,`macos`、`osx`、`mac` 归一到 `darwin`,`win*` 归一到 `windows`。省略时沿用内置清单里的平台矩阵;内置清单里没有的 agent 省略则视为不限制。
-- `version`:可选,覆盖该 agent 的最新版本号。桌面版也认它,写了就不再查官方索引或清单。
-- `url`:可选,覆盖下载地址,deb、exe、dmg 类 agent 直接用它。桌面版也认它:chatgpt 与 claude-desktop 按当前平台的包类型装这个地址;comfyui-desktop、kimi-desktop 与 mcode-desktop 按地址的扩展名分派,不带扩展名的地址会报"不知道如何安装"。
+- `version`:可选,覆盖该 agent 的最新版本号。桌面版也认它,写了就不再查官方索引或清单。kimi-desktop 在 linux/arm64 上不认它,当前版本与最新版本都取 Kimi CLI,升级时打印一行 `arm64 的当前版本与最新版本取 Kimi CLI，清单里的 version 不适用，已忽略`。
+- `url`:可选,覆盖下载地址,deb、exe、dmg 类 agent 直接用它。桌面版也认它:chatgpt 与 claude-desktop 按当前平台的包类型装这个地址;comfyui-desktop、kimi-desktop 与 mcode-desktop 按地址的扩展名分派,不带扩展名的地址会报"不知道如何安装"。kimi-desktop 在 linux/arm64 上装的是套壳,清单里的 `url` 会被忽略并打印一行说明。
 - 模板条目也吃 `platforms`:`agy` 六个平台,`antigravity` 只有 `linux/amd64` 与 `linux/arm64`。远端清单没写这两个名字时,合并后仍然保留内置声明。
 
 加载顺序:`--manifest` 或 `UPAGT_MANIFEST` → GitHub raw → Gitee raw → 二进制内置默认。远程清单按字段覆盖内置条目,省略的字段沿用内置值;`UPAGT_MANIFEST_URLS` 可用逗号分隔改默认来源列表。GitHub 与 Gitee 两个仓库上的 `agents.json` 保持一致。
@@ -377,7 +377,7 @@ scripts/release.sh v0.1.0
 - 交互接管:在 `/tmp` 副本里用假 agent 实测,提示能显示也能回答,界面恢复后完好,汇总计数正确。
 - 升级后版本校验:假 agent 升级后版本变化时判成功,版本不变时判失败并带上说明。
 - 独立验收(mcode 会话)复核了 agent 层、界面层与 v0.1.4 的回归项。
-- 14 个条目:`status` 列出全部 14 行;`--dry-run chatgpt claude-desktop comfyui-desktop` 成功 3 个失败 0 个;`--dry-run all` 首行打印 `跳过 kimi-desktop mcode-desktop:当前平台 linux/arm64 不支持`,成功 12 个失败 0 个,退出码 0。
+- 14 个条目(本轮之前):`status` 列出全部 14 行;`--dry-run chatgpt claude-desktop comfyui-desktop` 成功 3 个失败 0 个;`--dry-run all` 首行打印 `跳过 kimi-desktop mcode-desktop:当前平台 linux/arm64 不支持`,成功 12 个失败 0 个,退出码 0。本轮之后 kimi-desktop 已支持 linux/arm64,`all` 只跳过 mcode-desktop。
 - 桌面版的单元测试:apt 索引解析(取最新、epoch、跳过解析不了的版本、拒绝危险 pool 路径、返回 SHA256)、Debian 版本比较、pool deb 的 SHA256 校验、key 指纹校验、下载文件类型校验、五个条目在各平台的资产表。
 - chatgpt 与 claude-desktop 两个 apt 源的 arm64 真实索引用 `parseAptPackages` 解析过,拿到的版本与 pool 文件名与官方源一致。
 - 交互界面 14 行在 100x24、80x24、100x19(列表窗口化,出现"下面还有 7 个")与 60x20 的渲染。
@@ -391,6 +391,7 @@ scripts/release.sh v0.1.0
 - v0.1.11 界面 `/setting`:`tmux` 下输入行、按键隔离、六个子命令、写后重载、斜杠命令不触发升级;`customs/` 里的纯配置条目在界面里勾选回车能真正执行它的 `update`,`/setting add` 之后新条目立刻可升级,`disable` 再 `enable` 的条目仍可升级。
 - v0.1.11 独立验收(mcode MiniMax-M3.1-Flash,advisor off):验收 A(U3b 备份 + 跨单元串联 + 全量回归)16 条全过,判定通过;验收 B(界面 + `setting remove` + 探针)判定有条件通过,提出的 P1(界面无法升级 `customs/` 纯配置条目)与 P2(`setting remove` 凭空写总配置)已修;修完后的 U6 聚焦验收 13 条全过,判定通过,验收者自写的 7 条探针没有发现新问题。
 - Antigravity:`agy --version` 实测 `1.5.16`;`antigravity` 的 check 实测 `2.35.0`;升级命令只验证了页面解析、架构选择与安装目录安全检查。
+- kimi-desktop 的 `linux/arm64` 套壳分支:`gofmt`、`go vet`、`go test ./...`、`go test -race ./...`、六平台交叉编译全绿;arm64 的当前版本探测、最新版本、演练不写文件、备份命名与 `-2`/`-3`、内容相同不备份、清单 `url` 被忽略、CLI 落后时复用 `kimi` 的升级链路、CLI 已是最新时跳过,全部由单元测试覆盖;嵌入脚本过 `bash -n`。
 
 未验证:
 
@@ -404,7 +405,10 @@ scripts/release.sh v0.1.0
 - 五个桌面版在 macOS 与 Windows 上的真实安装:只经过交叉编译与单元测试。
 - claude.ai 的 macOS 与 Windows redirect 地址从本机返回 403,这条链路无法在本机验证;错误信息里写了官方下载页 `https://claude.ai/download`。
 - 写 apt 源与 keyring、gpg 指纹校验、真实 pool deb 的下载与 SHA256 校验:本机只跑过 `--dry-run` 与单元测试,没有用 sudo 写 `/etc/apt`。
-- kimi-desktop 与 mcode-desktop 在本机 linux/arm64 属于"不支持",它们的安装路径只经过单元测试。
+- mcode-desktop 在本机 linux/arm64 属于"不支持",它的安装路径只经过单元测试。
+- kimi-desktop 的 linux/arm64 分支没有真实执行过:套壳文件没有写进本机,CLI 升级与卸载都没跑,只跑过单元测试、`--dry-run` 与只读的 `status`。
+- kimi-desktop 在 linux/arm64 上断网时(推断,未实测):升级会写好套壳文件并打印「无法判断」,但升级后的版本校验会因探测失败报 `升级后版本探测失败`。
+- kimi-desktop 的 arm64 卸载会删掉图标文件;本机图标与内置内容相同时升级不会备份它,卸载后只能从仓库的 `internal/agent/assets/` 找回。
 - 向真实会话投递收尾提示:`codex queue`、`orca-ide agent send`、`orca-ide orchestration send`、`claude --resume` 都没有实测,只经过假接缝的单元测试。
 - 真实模式下跑 claude、chatgpt、codex、orca 这四个条目:本机有别的项目在跑 codex 与 claude 会话,ChatGPT 桌面版也在运行,所以没有跑。
 - macOS 的 BSD `script` 语法:只有单元测试覆盖,本机没有 macOS。

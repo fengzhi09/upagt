@@ -147,7 +147,7 @@ upagt --help              帮助
 - 各 agent 按平台选资产:Orca 从 release 的 assets 里按扩展名与架构匹配;ZCode 按 `<dir>-<arch>/ZCode-<v>-<suffix>.<ext>` 拼地址;npm 类 agent 走 npm,Windows 上用 `cmd /c npm` 且不加 sudo。
 - 读本机版本按平台分派:Linux 用 `dpkg-query`,macOS 用 `defaults read` 读 Info.plist,Windows 用 `reg query` 读 DisplayVersion。
 - 安装按扩展名分派:`.deb` 走 `apt-get install`,`.exe` 走 NSIS 静默安装,`.dmg` 走 `hdiutil` 挂载后拷贝 `.app`,`msix` 走 `Add-AppxPackage`。桌面版的下载地址常不带扩展名,所以按渠道声明的包类型分派,下载后再按服务端给的文件名或最终 URL 核对类型。
-- 桌面版按平台选资产:`chatgptDesktopAsset`、`claudeDesktopAsset`、`comfyDesktopAsset`、`kimiDesktopAsset`、`mcodeDesktopAsset` 五张表各返回下载地址与包类型。
+- 桌面版按平台选资产:`chatgptDesktopAsset`、`claudeDesktopAsset`、`comfyDesktopAsset`、`kimiDesktopAsset`、`mcodeDesktopAsset` 五张表各返回下载地址与包类型。kimi-desktop 在 `linux/arm64` 不查这张表,走套壳分支,见文末「kimi-desktop 按架构分支」。
 - Linux 上的 chatgpt、claude-desktop、comfyui-desktop 走 apt:读索引取版本、pool 文件名与 SHA256,自己下载并用 `crypto/sha256` 校验后用 `apt-get install` 装。claude-desktop 需要 upagt 先写 keyring 与源,写之前用 `gpg --show-keys` 校验指纹,不符就中止且不写任何文件;写完只刷这一个源。
 
 ## Agent 表
@@ -162,7 +162,7 @@ upagt --help              帮助
 | comfyui-desktop | Linux `dpkg-query` 包 `comfyui-desktop-2`;macOS Info.plist `Comfy Desktop`;Windows `reg query` | Linux:`https://dl.comfy.org/apt` 的 Packages;macOS 与 Windows:`https://api.github.com/repos/Comfy-Org/Comfy-Desktop/releases/latest` 的 `tag_name` | Linux:`aptInstallPoolDeb`(deb 自带源);macOS 与 Windows:`https://dl.todesktop.com/241130tqe9q3y`,按 User-Agent 返回 dmg 或 exe,只下载一次并装这个文件 |
 | dsh | `dsh --version` → `0.2.2-rc.5` | npm `@deepseek-ai/dsh` | `sudo npm install -g @deepseek-ai/dsh@latest` |
 | kimi | `kimi --version` → `2.9.0` | npm `@moonshot-ai/kimi-code` | `sudo npm install -g @moonshot-ai/kimi-code@latest` |
-| kimi-desktop | Linux `dpkg-query` 包 `kimi-code-app`;macOS Info.plist `Kimi Code`;Windows `reg query` | `https://code.kimi.com/kimi-code/desktop/latest-linux.yml`、`latest-mac.yml`、`latest.yml` 的顶层 `version` | 下载 `https://code.kimi.com/kimi-code/desktop/download/` 下的 `KimiCode-linux-amd64.deb`、`KimiCode-mac-x64.dmg`、`KimiCode-mac-arm64.dmg`、`KimiCode-win-x64.exe` 并安装 |
+| kimi-desktop | `linux/arm64`:套壳脚本与 desktop 文件都在时 `kimi --version`;其余平台 Linux `dpkg-query` 包 `kimi-code-app`、macOS Info.plist `Kimi Code`、Windows `reg query` | `linux/arm64`:`https://code.kimi.com/kimi-code/latest`;其余平台 `https://code.kimi.com/kimi-code/desktop/latest-linux.yml`、`latest-mac.yml`、`latest.yml` 的顶层 `version` | `linux/arm64`:写 web UI 套壳的三个文件,CLI 落后时调 `kimiAgent.UpgradeChecked`;其余平台下载 `https://code.kimi.com/kimi-code/desktop/download/` 下的 `KimiCode-linux-amd64.deb`、`KimiCode-mac-x64.dmg`、`KimiCode-mac-arm64.dmg`、`KimiCode-win-x64.exe` 并安装 |
 | mcode | `mcode --version` → `0.8.2` | npm `@minimax-ai/code` | `mcode update`;未安装时 Windows 走 `powershell -NoProfile -Command "irm https://filecdn.minimax.chat/public/install.ps1 | iex"`,Linux 与 macOS 走 `curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash`。已安装执行前打印提示:更新会替换正在运行的 mcode 运行时 |
 | mcode-desktop | Linux `dpkg-query` 包 `minimax-code-desktop`;macOS Info.plist `MiniMax Code`;Windows `reg query` | `https://filecdn.minimax.chat/public/minimax-agent-prod/release/latest-mac.yml`、`latest.yml` 的顶层 `version` | 按版本拼 `MiniMax%20Code-<v>.dmg`、`MiniMax%20Code-<v>-arm64.dmg`、`MiniMax%20Code%20Setup%20<v>-x64.exe`、`MiniMax%20Code%20Setup%20<v>-arm64.exe` 并安装 |
 | orca | Linux `dpkg-query -W -f='${Version}' orca-ide` | `https://api.github.com/repos/stablyai/orca/releases/latest` 的 `tag_name` 与 assets 的 `browser_download_url`;API 不可用或被限流时用 `git ls-remote --tags --refs` 取最新 tag,再按资产命名规则拼下载地址 | 下载对应平台安装包(下载链接加 `--gh-proxy` 前缀)并安装;运行中时由会话闸门处理(见「v0.1.7 会话闸门」) |
@@ -186,7 +186,7 @@ upagt --help              帮助
 - pi 的实测依据:npm 安装上 `pi update` 报 `pi cannot self-update this installation`;本地前缀形态用 `-g --prefix` 会装出第二个 pi 且旧入口不升级;入口在 `<前缀>/tools/pi` 这类不叫 `bin` 的目录时,按入口位置取前缀会算成 `<前缀>/lib`,原入口永远不升级。
 - 桌面版的 `Current` 统一走 `installedVersion(linuxPkg, appName)`,只有 chatgpt 在 Windows 上先查 MSIX 包列表,因为 MSIX 安装不留卸载注册表项。
 - 桌面版的 `Upgrade` 先 `refuseIfRunning`,再认清单的 `url`,再按平台走 apt 或下载安装。`refuseIfRunning` 在 `--dry-run` 下不拒绝。
-- 五个桌面版的 `Interactive` 都是"非演练且 sudo 需要密码",因为装 deb 要 root。
+- 除 kimi-desktop 的 `linux/arm64` 外,五个桌面版的 `Interactive` 都是"非演练且 sudo 需要密码",因为装 deb 要 root。kimi-desktop 的 `linux/arm64` 只在 CLI 落后或探测不出、且 sudo 需要密码时才要终端。
 - apt 索引里解析不了的版本只有在能用 `debianCompare` 证明比选中的版本旧时才静默跳过;证明不了或它更新就报错,避免把偏旧的版本当成最新。
 - apt 索引里的 `Filename` 不一定带 `pool/` 前缀(comfyui-desktop 就不带),所以下载地址是 `URI + "/" + Filename`,并拒绝含 `..` 或以 `/` 开头的路径。
 - npm registry JSON 的形状是 `{"version":"0.177.3", ...}`。
@@ -451,7 +451,7 @@ codex 与 chatgpt 靠扫 `/proc/<pid>/fd` 定位 thread。darwin 与其它平台
 | claude-desktop | None | `/usr/lib/claude-desktop/claude-desktop`(排除 `--type=`) | 无 | 无 |
 | comfyui | None | `main.py` 且工作目录在 `~/ComfyUI` 下 | 无 | 无 |
 | comfyui-desktop | None | `/opt/Comfy Desktop` | 无 | 无 |
-| kimi-desktop | None | 现有 `kimiDesktopRunningPattern` | 无 | 无 |
+| kimi-desktop | None | `kimiDesktopRunningPattern(goos, goarch)`;`linux/arm64` 返回空串,不做运行检测 | 无 | 无 |
 | mcode-desktop | None | 现有 `mcodeDesktopRunningPattern` | 无 | 无 |
 
 ResumeOnly 与 None 的条目不查会话、也不打印恢复命令:它们跳过升级,会话不会丢。各 agent 自己的恢复命令记在 `docs/session-capability.md`,那是调研结果,不是 upagt 的输出。
@@ -731,4 +731,19 @@ upagt uninstall [--no-backup] [--dry-run] [--force] <name> [<name>...]
 - 不自动恢复备份包。
 - 界面斜杠命令不触发升级或卸载。
 - 不校验 `tpls/` 里的命令内容,只做严格字段解析;同步来源必须可信。
+
+## kimi-desktop 按架构分支（未发布）
+
+官方桌面版只有 x86_64,`linux/arm64` 上改用 Kimi CLI 的本地 web UI 套壳。只有 `linux/arm64` 走这条分支,其余平台保持原链路。
+
+- 判定:`kimiDesktopShell(goos, goarch)` 只对 `linux/arm64` 为真,用 `runtimeGOOS()` 与 `runtimeGOARCH()` 调用。
+- 套壳的三个文件,路径基于 `os.UserHomeDir()`:`~/.local/bin/kimi-code-app.sh`(0755)、`~/.local/share/applications/kimi-code-app.desktop`(0644)、`~/.local/share/icons/kimi-code.svg`(0644)。脚本与图标用 `//go:embed` 从 `internal/agent/assets/` 读;desktop 是带 `{{EXEC}}` 与 `{{ICON}}` 占位符的模板,安装时换成解析出的绝对路径,源码里不写死用户名。
+- 写文件:目标不存在就新建并打印 `新建`;内容相同打印 `未变`,不备份也不覆盖;内容不同先备份到 `<路径>.bak-<YYYYMMDD-HHMMSS>`(用 `O_EXCL` 抢文件名,冲突依次 `-2`、`-3`,不覆盖已有备份),备份成功才用 `config.AtomicWriteMode` 原子覆盖。`--dry-run` 只打印 `将新建` / `将备份` / `将覆盖`。
+- `Current`:脚本或 desktop 任一缺失、或 `kimi` 不在 `PATH` 都返回 `ErrNotInstalled`;否则返回 `kimi --version`。图标不参与判定,删掉图标后仍算已安装,下次升级补回。
+- `Latest`:arm64 不查清单 `version`,直接读 `kimiDesktopCLILatestURL`(`https://code.kimi.com/kimi-code/latest`,纯文本),空响应报错;其余平台仍然清单 `version` 优先。
+- `Upgrade`:清单 `url` 与 `version` 在 arm64 都不适用,各有值时各打印一行说明后忽略;`kimi` 不在 `PATH` 时报错并提示 `upagt kimi`;先写三个文件,再用 `kimiCLILatestVersion` 比较 CLI 版本,落后时调 `kimiCLIUpgrade`(默认 `kimiAgent.UpgradeChecked`,带 `kimi` 自己的会话闸门与 allow-scripts 预处理),已是最新或探测失败只打印一行。
+- `Session`:`kimiDesktopRunningPattern(goos, goarch)` 在 `linux/arm64` 返回空串,不做运行检测;其余平台不变。
+- `Interactive`:arm64 只在「非演练、CLI 落后或探测不出、且 `SudoNeedsPassword()`」时为真;amd64 仍是 `desktopNeedsTerminal(o)`。arm64 的最新版本探测带 3 秒限时,断网时界面不会卡到 60 秒;`kimiCLICurrent` 与 `Upgrade` 的探测不设限时。
+- `agents.json`:`kimi-desktop` 的 `platforms` 加 `linux/arm64`。`tpls/kimi-desktop.json` 的 `update` 与 `check` 保持空,`uninstall` 先判 `uname -s` 为 Linux 再按 `uname -m` 分支:amd64 走 `sudo apt-get remove -y kimi-code-app`,arm64 删三个套壳文件,其余架构报错退出。
+- 接缝与测试:`kimiDesktopCLILatestURL`、`kimiDesktopNow`、`kimiDesktopSudoNeedsPassword`、`kimiCLIUpgrade` 都可替换;测试用临时 `HOME` 与桩 `kimi`,不写本机文件,不跑 npm 或 sudo。
 

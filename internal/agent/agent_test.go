@@ -396,8 +396,8 @@ func TestDownloadDesktopPlatforms(t *testing.T) {
 		},
 		{
 			name:        "kimi-desktop",
-			supported:   []string{"linux/amd64", "darwin/amd64", "darwin/arm64", "windows/amd64"},
-			unsupported: []string{"linux/arm64", "windows/arm64"},
+			supported:   []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64"},
+			unsupported: []string{"windows/arm64"},
 		},
 		{
 			name:        "mcode-desktop",

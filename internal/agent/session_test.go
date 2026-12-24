@@ -906,7 +906,7 @@ func TestSessionCapabilities(t *testing.T) {
 		if c.patterns != nil && !slices.Equal(a.Session.Patterns, c.patterns) {
 			t.Errorf("%s 的 Patterns = %q,应为 %q", c.name, a.Session.Patterns, c.patterns)
 		}
-		if runtime.GOOS == "linux" && c.name != "mcode-desktop" && len(a.Session.Patterns) == 0 {
+		if runtime.GOOS == "linux" && !(c.name == "kimi-desktop" && runtime.GOARCH == "arm64") && c.name != "mcode-desktop" && len(a.Session.Patterns) == 0 {
 			t.Errorf("%s 在 linux 上没有运行检测模式", c.name)
 		}
 		for _, p := range a.Session.Patterns {

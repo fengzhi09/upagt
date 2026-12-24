@@ -187,6 +187,7 @@ func TestServedFileName(t *testing.T) {
 }
 
 func TestDesktopUpgradeUsesManifestURL(t *testing.T) {
+	swapPlatform(t, "linux", "amd64")
 	m := &manifest.Manifest{Agents: map[string]manifest.Entry{
 		"kimi-desktop":  {URL: "https://example.com/KimiCode-linux-amd64.deb"},
 		"mcode-desktop": {URL: "https://example.com/MiniMax%20Code-3.1.26.dmg"},
@@ -667,7 +668,7 @@ func TestRunningAppPatterns(t *testing.T) {
 			[]string{"/Applications/Claude.app"}},
 		{"comfyui-desktop", func(goos string) []string { return runningPatterns(comfyDesktopRunningPattern(goos)) },
 			[]string{"/opt/Comfy Desktop"}, []string{"/Applications/Comfy Desktop.app"}},
-		{"kimi-desktop", func(goos string) []string { return runningPatterns(kimiDesktopRunningPattern(goos)) },
+		{"kimi-desktop", func(goos string) []string { return runningPatterns(kimiDesktopRunningPattern(goos, "amd64")) },
 			[]string{"/opt/Kimi Code"}, []string{"/Applications/Kimi Code.app"}},
 		{"mcode-desktop", func(goos string) []string { return runningPatterns(mcodeDesktopRunningPattern(goos)) },
 			nil, []string{"/Applications/MiniMax Code.app"}},
@@ -681,6 +682,9 @@ func TestRunningAppPatterns(t *testing.T) {
 		if got := c.pattern("windows"); got != nil {
 			t.Errorf("%s 的 windows pattern 应为空,得到 %q", c.name, got)
 		}
+	}
+	if got := runningPatterns(kimiDesktopRunningPattern("linux", "arm64")); got != nil {
+		t.Errorf("kimi-desktop 的 linux/arm64 pattern 应为空,得到 %q", got)
 	}
 }
 

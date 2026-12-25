@@ -5,8 +5,11 @@ set -uo pipefail
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/kimi-code-app"
 mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
 URL_FILE="$STATE_DIR/url"
 LOG_FILE="$STATE_DIR/server.log"
+if [[ -e "$URL_FILE" ]]; then chmod 600 "$URL_FILE"; fi
+if [[ -e "$LOG_FILE" ]]; then chmod 600 "$LOG_FILE"; fi
 PORT=58660
 APP_CLASS="KimiCode"
 
@@ -16,6 +19,8 @@ port_alive() {
 
 open_app() {
   if command -v google-chrome >/dev/null 2>&1; then
+    mkdir -p "$STATE_DIR/chrome-profile"
+    chmod 700 "$STATE_DIR/chrome-profile"
     google-chrome --app="$1" --class="$APP_CLASS" \
       --user-data-dir="$STATE_DIR/chrome-profile" \
       --no-first-run --no-default-browser-check >/dev/null 2>&1 &
@@ -40,6 +45,7 @@ fi
 
 # 2) 启动新实例（--no-open 抑制默认浏览器，端口占用时 kimi 会自动换号）
 : >"$LOG_FILE"
+chmod 600 "$LOG_FILE"
 nohup kimi web --no-open --port "$PORT" --log-level info --web-title "Kimi Code" \
   >>"$LOG_FILE" 2>&1 &
 disown 2>/dev/null || true
@@ -57,4 +63,5 @@ if [[ -z "${url:-}" ]]; then
 fi
 
 printf '%s\n' "$url" >"$URL_FILE"
+chmod 600 "$URL_FILE"
 open_app "$url"

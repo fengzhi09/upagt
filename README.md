@@ -394,6 +394,7 @@ scripts/release.sh v0.1.0
 - kimi-desktop 的 `linux/arm64` 套壳分支:`gofmt`、`go vet`、`go test ./...`、`go test -race ./...`、六平台交叉编译全绿;arm64 的当前版本探测、最新版本、演练不写文件、备份命名与 `-2`/`-3`、内容相同不备份、清单 `url` 被忽略、CLI 落后时复用 `kimi` 的升级链路、CLI 已是最新时跳过,全部由单元测试覆盖;嵌入脚本过 `bash -n`。
 - kimi-desktop 的 `linux/arm64` 套壳修法(2026-12-24):脚本给 Chrome 传独立 `--user-data-dir` 后,真实升级触发了「备份成 `.bak-<时间戳>` 再原子覆盖」这条路径(备份 `kimi-code-app.sh.bak-20261224-230300` 与原文件逐字节一致),覆盖后的脚本开出的窗口 `WM_CLASS` 是 `("127.0.0.1", "KimiCode")`,`wmctrl -lx` 显示 `127.0.0.1.KimiCode`;独立 Chrome 实例在窗口关闭后自行退出,真实状态目录没有被写。
 - kimi-desktop 的 `linux/arm64` 真机实测(2026-12-24,报告 `/tmp/accept-upagt-real-arm64.md`):用 `e3b6372` 的本机构建替换 `~/.local/bin/upagt` 后,真实升级(`2.11.0 → 2.11.0`,三个文件「未变」、无备份、无 sudo、升级后校验成功、退出码 0)、真实卸载(临时 `UPAGT_HOME` 加 `setting sync` 提供卸载命令,`rm -f` 删掉三个文件,`enabled` 置 false,退出码 0)、新装(三个「新建」,与手工备份逐字节一致,退出码 0)与 `kimi web` 套壳(3 秒内 `127.0.0.1:58660` 监听,Chrome 开出窗口,带 token 的 `/api/v1/meta` 返回 200、不带 token 返回 401)都跑通,清理后本机内容回到实测前。
+- kimi-desktop 的 `linux/arm64` 套壳权限收紧(2026-12-25):脚本在 `mkdir -p "$STATE_DIR"` 后 `chmod 700`,已有的 `url` 与 `server.log` 各收紧到 600,新建 `server.log` 与写完 `url` 后各收紧到 600,启动 Chrome 前先建 `chrome-profile` 再 `chmod 700`。用 `/tmp` 里的桩 `kimi`、桩 `google-chrome`、桩 `notify-send` 跑了三条路径:启动新实例(700/600/600/700,kimi 调用 1 次,Chrome 收到 `--app`、`--class=KimiCode`、`--user-data-dir`、`--no-first-run`、`--no-default-browser-check`)、复用已有实例(先把权限改回 775/664 再跑,收敛回 700/600/600/700,kimi 调用 0 次,`url` 未被改写)、启动失败(退出码 1,目录已是 700,`url` 与 `server.log` 是 600,`chrome-profile` 未创建,通知被记录)。独立验收(mcode MiniMax-M3.1-Flash,advisor off)判定有条件通过,P1 0 条、P2 1 条(没有 Google Chrome 时走 `xdg-open`,带 token 的 URL 进默认浏览器自己的历史库)、P3 6 条。没有开真实窗口,没有起真实 `kimi web`,真实状态目录与本机已装脚本都没有被碰。
 
 未验证:
 
@@ -490,7 +491,7 @@ scripts/release.sh v0.1.0
 - 纯配置条目没有最新版本来源,界面结果行与命令行的动作标签都是 `[未知]` / `动作: 未知`,即使升级成功。
 - kimi-desktop 的 `linux/arm64` 套壳给 Chrome 传独立 `--user-data-dir`(`$STATE_DIR/chrome-profile`),让 `--class=KimiCode` 在 Chrome 已在运行时也生效(2026-12-24 实测,窗口 `WM_CLASS` 从 `("127.0.0.1", "Google-chrome")` 变成 `("127.0.0.1", "KimiCode")`)。代价是这个独立配置目录留在状态目录里,实测首启 5.5–8.1 MB、加载 Kimi web UI 后约 19 MB,卸载时不清;`WM_CLASS` 的第一个串仍是 `127.0.0.1`,`StartupWMClass=KimiCode` 匹配的是第二个串。窗口标题带当前会话名。
 - kimi-desktop 的 `linux/arm64` 新建套壳文件用固定模式(脚本 0755、desktop 与图标 0644),不保留原文件的权限;实测里原文件是 775/664,新装后变成 755/644。内容相同时走「未变」,不动权限。
-- kimi-desktop 套壳的独立 Chrome 配置目录会把带 token 的 URL 写进浏览器历史(`Default/History`、`Default/Sessions`),卸载时不清;状态目录里的 `url` 文件权限是 664,同机其他用户可读。点一次图标会拉起一整套独立 Chrome(实测 12–25 个进程),关闭窗口后 10 秒内自行退出。
+- kimi-desktop 套壳的独立 Chrome 配置目录会把带 token 的 URL 写进浏览器历史(`Default/History`、`Default/Sessions`),卸载时不清。仓库里的脚本已把状态目录收紧到 700、`url` 与 `server.log` 收紧到 600、`chrome-profile` 收紧到 700(2026-12-25,只用 `/tmp` 桩程序验证过,没有在真机上跑);已装旧脚本的机器要等下一次升级覆盖脚本并启动一次才收敛,在此之前状态目录仍是 775、`url` 与 `server.log` 仍是 664。收紧只挡同机其他用户,token 仍留在磁盘上,卸载仍然不清理。没有 Google Chrome 的机器走 `xdg-open`,带 token 的 URL 会进默认浏览器自己的历史库,那部分权限由浏览器决定,本轮没有堵。点一次图标会拉起一整套独立 Chrome(实测 12–25 个进程),关闭窗口后 10 秒内自行退出。
 
 ## License
 

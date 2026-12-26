@@ -695,8 +695,12 @@ upagt uninstall [--no-backup] [--dry-run] [--force] <name> [<name>...]
 - 包名 `backups/<name>-<YYYYMMDD-HHMMSS>.tar.gz`,本地时间。用 `O_EXCL` 创建,同名已存在时依次试 `-2`、`-3`,不覆盖旧包。
 - `config_dir` 为空、不存在或不是目录时打印 `跳过备份: …` 并继续卸载。根路径是符号链接时先解析并打印 `配置目录是符号链接，已解析为 <路径>`;目录内部的符号链接仍然不进包。
 - 只收普通文件。跳过符号链接与非普通文件;目录名命中 31 个黑名单名字(例如 `sessions`、`cache`、`logs`、`.git`、`node_modules`、`skills`、`plugins`、`bin`)时整棵子树不遍历;扩展名 `.sqlite`、`.db`、`.log`、`.wal`、`.shm` 跳过;大于 1 MiB 的文件跳过。
+- 凭据文件按 basename 忽略大小写排除,只对普通文件生效,不看内容。三组数据在 `excludedBackupExts` 旁边:`excludedCredentialBackupNames`(`.credentials.json`、`.credentials.yaml`、`.credentials.yml`、`credentials.json`、`credentials.yaml`、`credentials.yml`、`auth.json`、`server.token`)、`excludedCredentialBackupExts`(`.key`、`.token`、`.env`、`.pem`、`.p12`、`.pfx`)、`excludedCredentialBackupSubstrings`(`secret`、`credential`、`password`、`passwd`、`token`),由 `credentialBackupExcluded(rel)` 判断。`config.toml`、`config.yaml`、`config.json`、`settings.json` 不排除。目录名命中子串不整棵跳过,只判定普通文件的 basename。命中的文件计入跳过文件数与 `credentialSkipped`,不进「最大的跳过文件」列表。
+- 备份包与包内条目统一用 `backupFileMode`(0600):`openExclusiveBackup` 用它创建包文件,`writeBackupEntry` 用它写 `tar.Header.Mode`,不保留原文件权限,避免 0600 的凭据进包后被同机其他用户读取。`backups/` 目录本身仍是 0755。
 - 一个可打包的文件都没有时不生成空包,打印 `没有可打包的文件（全部被排除或超过 1 MiB）` 并列出最大的三个被跳过文件,卸载照常继续。
-- 备份完成时打印包路径、打包文件数、压缩包字节数、`config_dir` 总大小、跳过文件数与最大的跳过文件。
+- 备份完成时打印包路径、打包文件数、压缩包字节数、`config_dir` 总大小、跳过文件数、跳过凭据文件数、被排除的凭据文件路径列表(相对 `config_dir`,`filepath.ToSlash`,`sort.Strings` 排序,只打印路径不打印内容)与最大的跳过文件。`--dry-run` 的备份计划打印同样的凭据计数与路径列表,仍然不生成包。计数为 0 时不打印路径列表。
+- 一个可打包的文件都没有时,真实备份与 `--dry-run` 都要先打印凭据计数与路径列表,再打印 `没有可打包的文件（全部被排除或超过 1 MiB）` 与最大的跳过文件;两条路径的凭据信息必须一致,真实备份仍然不生成空包、返回空路径。
+- `uninstallUsageText` 的说明写明:包与包内条目权限 0600、按文件名排除凭据文件(简述三类规则)、通用配置照常进包、输出会列出被排除的凭据文件名且不打印内容、恢复时凭据需要自己单独留存、卸载前先跑 `--dry-run` 查看名单并自行复制留存。
 - 升级前(`UpgradeChecked` 里,平台检查之后、闸门与 `--force` 之前)扫描 `backups/`,按条目名精确匹配 `<name>-<时间戳>[-<序号>].tar.gz`,时间戳新的在前,逐个打印 `发现备份包: <路径> (<字节数>)`。只提示,不自动恢复。
 
 ### 界面斜杠命令

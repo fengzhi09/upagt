@@ -35,6 +35,43 @@ var excludedBackupExts = map[string]bool{
 	".sqlite": true, ".db": true, ".log": true, ".wal": true, ".shm": true,
 }
 
+// backupFileMode 是备份包文件及包内条目的统一权限，不保留原文件权限，避免凭据被同机其他用户读取。
+const backupFileMode os.FileMode = 0o600
+
+// excludedCredentialBackupNames 按 basename 精确排除的凭据文件名（忽略大小写）。
+// 只对这些规则命中的普通文件生效，用于避免 auth/token/credentials 类文件进入备份包。
+var excludedCredentialBackupNames = map[string]bool{
+	".credentials.json": true, ".credentials.yaml": true, ".credentials.yml": true,
+	"credentials.json": true, "credentials.yaml": true, "credentials.yml": true,
+	"auth.json": true, "server.token": true,
+}
+
+// excludedCredentialBackupExts 按 basename 扩展名排除的凭据文件（忽略大小写）。
+var excludedCredentialBackupExts = map[string]bool{
+	".key": true, ".token": true, ".env": true, ".pem": true, ".p12": true, ".pfx": true,
+}
+
+// excludedCredentialBackupSubstrings 是 basename 包含即排除的凭据关键字（忽略大小写）。
+// 不使用 config/settings 等通用词，通用配置文件仍是备份主体。
+var excludedCredentialBackupSubstrings = []string{
+	"secret", "credential", "password", "passwd", "token",
+}
+
+// credentialBackupExcluded 判断普通文件是否因文件名看起来像凭据而被排除。
+// 仅按 basename 匹配，忽略大小写；不检查文件内容。
+func credentialBackupExcluded(rel string) bool {
+	base := strings.ToLower(filepath.Base(rel))
+	if excludedCredentialBackupNames[base] || excludedCredentialBackupExts[filepath.Ext(base)] {
+		return true
+	}
+	for _, s := range excludedCredentialBackupSubstrings {
+		if strings.Contains(base, s) {
+			return true
+		}
+	}
+	return false
+}
+
 type uninstallOptions struct {
 	names    []string
 	noBackup bool
@@ -52,6 +89,14 @@ func uninstallUsageText() string {
 
 说明:
   默认把 config_dir 打包到 UPAGT_HOME/backups/<name>-<时间戳>.tar.gz,不删除配置。
+  压缩包文件与包内每个条目的权限都是 0600,不保留原文件权限。
+  文件名看起来像凭据的普通文件不进包,按 basename 忽略大小写匹配三类规则:
+  精确名(如 auth.json、credentials.json、.credentials.yaml、server.token)、
+  扩展名(.key/.token/.env/.pem/.p12/.pfx)、basename 含 secret/credential/password/passwd/token;
+  config.toml、config.yaml、config.json、settings.json 等通用配置照常进包。
+  备份完成与 --dry-run 的输出会列出被排除的凭据文件名,不打印内容。
+  恢复时凭据文件需要自己单独留存。
+  卸载前先运行 --dry-run 查看被排除的凭据文件列表,并自行复制留存这些文件。
   进程检测复用升级的进程匹配逻辑,不终止任何进程;--force 跳过检测与中断模板。
   卸载成功后把总配置中的该条目置为关闭;卸载失败不改 enable。
   --no-backup 与 --dry-run 同时使用时以 --no-backup 为准,不打印备份计划。
@@ -279,7 +324,7 @@ func backupExcluded(rel string) bool {
 }
 
 func planBackup(src, target string, out io.Writer) error {
-	packed, skipped, total, largest, err := walkBackupFiles(src, func(rel string, info os.FileInfo, path string) error {
+	packed, skipped, credentialSkipped, total, largest, credentialFiles, err := walkBackupFiles(src, func(rel string, info os.FileInfo, path string) error {
 		_ = rel
 		_ = info
 		_ = path
@@ -288,11 +333,22 @@ func planBackup(src, target string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "备份计划: 将打包 %d 个文件 -> %s (config_dir 总大小 %d 字节,跳过 %d 个)\n", packed, target, total, skipped)
+	fmt.Fprintf(out, "备份计划: 将打包 %d 个文件 -> %s (config_dir 总大小 %d 字节,跳过 %d 个,跳过凭据文件数 %d)\n", packed, target, total, skipped, credentialSkipped)
+	printCredentialFiles(out, credentialFiles)
 	if packed == 0 {
 		printNoPackable(out, largest)
 	}
 	return nil
+}
+
+func printCredentialFiles(out io.Writer, files []string) {
+	if len(files) == 0 {
+		return
+	}
+	fmt.Fprintln(out, "  跳过的凭据文件:")
+	for _, f := range files {
+		fmt.Fprintf(out, "    %s\n", f)
+	}
 }
 
 type backupEntry struct {
@@ -324,7 +380,7 @@ func openExclusiveBackup(target string) (*os.File, string, error) {
 		if seq > 1 {
 			name = fmt.Sprintf("%s-%d%s", base, seq, ext)
 		}
-		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, backupFileMode)
 		if err == nil {
 			return f, name, nil
 		}
@@ -341,7 +397,7 @@ func createBackup(src, target string, out io.Writer) error {
 
 func createBackupWithPath(src, target string, out io.Writer) (string, error) {
 	var entries []backupEntry
-	packed, skipped, total, largest, err := walkBackupFiles(src, func(rel string, info os.FileInfo, path string) error {
+	packed, skipped, credentialSkipped, total, largest, credentialFiles, err := walkBackupFiles(src, func(rel string, info os.FileInfo, path string) error {
 		entries = append(entries, backupEntry{rel: rel, path: path, info: info})
 		return nil
 	})
@@ -349,6 +405,8 @@ func createBackupWithPath(src, target string, out io.Writer) (string, error) {
 		return "", err
 	}
 	if packed == 0 {
+		fmt.Fprintf(out, "  跳过凭据文件数: %d\n", credentialSkipped)
+		printCredentialFiles(out, credentialFiles)
 		printNoPackable(out, largest)
 		return "", nil
 	}
@@ -391,6 +449,8 @@ func createBackupWithPath(src, target string, out io.Writer) (string, error) {
 	fmt.Fprintf(out, "  压缩包字节数: %d\n", stat.Size())
 	fmt.Fprintf(out, "  config_dir 总大小: %d 字节\n", total)
 	fmt.Fprintf(out, "  跳过文件数: %d\n", skipped)
+	fmt.Fprintf(out, "  跳过凭据文件数: %d\n", credentialSkipped)
+	printCredentialFiles(out, credentialFiles)
 	if len(largest) > 0 {
 		fmt.Fprintln(out, "  最大的跳过文件:")
 		for _, s := range largest {
@@ -408,7 +468,7 @@ func writeBackupEntry(tw *tar.Writer, e backupEntry) error {
 	defer srcFile.Close()
 	hdr := &tar.Header{
 		Name:     filepath.ToSlash(e.rel),
-		Mode:     0o644,
+		Mode:     int64(backupFileMode),
 		Size:     e.info.Size(),
 		ModTime:  e.info.ModTime(),
 		Typeflag: tar.TypeReg,
@@ -422,7 +482,7 @@ func writeBackupEntry(tw *tar.Writer, e backupEntry) error {
 	return nil
 }
 
-func walkBackupFiles(src string, accept func(rel string, info os.FileInfo, path string) error) (packed, skipped int, total int64, largest []skippedBackupFile, err error) {
+func walkBackupFiles(src string, accept func(rel string, info os.FileInfo, path string) error) (packed, skipped, credentialSkipped int, total int64, largest []skippedBackupFile, credentialFiles []string, err error) {
 	var skippedList []skippedBackupFile
 	skip := func(rel string, size int64) {
 		skipped++
@@ -466,6 +526,12 @@ func walkBackupFiles(src string, accept func(rel string, info os.FileInfo, path 
 			return nil
 		}
 		total += info.Size()
+		if credentialBackupExcluded(rel) {
+			credentialSkipped++
+			credentialFiles = append(credentialFiles, filepath.ToSlash(rel))
+			skipped++
+			return nil
+		}
 		if backupExcluded(rel) || excludedBackupExts[strings.ToLower(filepath.Ext(rel))] || info.Size() > maxBackupFileSize {
 			skip(rel, info.Size())
 			return nil
@@ -477,8 +543,9 @@ func walkBackupFiles(src string, accept func(rel string, info os.FileInfo, path 
 		return nil
 	})
 	if err != nil {
-		return 0, 0, 0, nil, err
+		return 0, 0, 0, 0, nil, nil, err
 	}
+	sort.Strings(credentialFiles)
 	sort.Slice(skippedList, func(i, j int) bool {
 		if skippedList[i].size != skippedList[j].size {
 			return skippedList[i].size > skippedList[j].size
@@ -488,5 +555,5 @@ func walkBackupFiles(src string, accept func(rel string, info os.FileInfo, path 
 	if len(skippedList) > 3 {
 		skippedList = skippedList[:3]
 	}
-	return packed, skipped, total, skippedList, nil
+	return packed, skipped, credentialSkipped, total, skippedList, credentialFiles, nil
 }

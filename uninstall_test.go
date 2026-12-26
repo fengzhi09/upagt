@@ -7,8 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/fengzhi09/upagt/internal/agent"
@@ -70,6 +72,13 @@ func TestCreateBackupFiltersEntries(t *testing.T) {
 	if !strings.Contains(out.String(), "打包文件数: 2") || !strings.Contains(out.String(), "跳过文件数: 5") {
 		t.Fatalf("unexpected backup summary:\n%s", out.String())
 	}
+	pkgInfo, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkgInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("backup package mode = %o, want 600", pkgInfo.Mode().Perm())
+	}
 	f, err := os.Open(target)
 	if err != nil {
 		t.Fatal(err)
@@ -89,6 +98,9 @@ func TestCreateBackupFiltersEntries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if hdr.Mode&0o777 != 0o600 {
+			t.Fatalf("entry %s mode = %o, want 600", hdr.Name, hdr.Mode&0o777)
+		}
 		b, err := io.ReadAll(tr)
 		if err != nil {
 			t.Fatal(err)
@@ -97,6 +109,93 @@ func TestCreateBackupFiltersEntries(t *testing.T) {
 	}
 	if len(got) != 2 || got["a.txt"] != "hello" || got["sub/b.txt"] != "world" {
 		t.Fatalf("unexpected archive contents: %v", got)
+	}
+}
+
+func TestCreateBackupExcludesCredentialFiles(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "cfg")
+	if err := os.MkdirAll(filepath.Join(src, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keep := []string{"config.toml", "config.yaml", "config.json", "settings.json", "notes.txt", "sub/data.txt"}
+	for _, name := range keep {
+		if err := os.WriteFile(filepath.Join(src, filepath.FromSlash(name)), []byte("keep:"+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	excluded := []string{
+		// 精确名
+		"auth.json", "AUTH.JSON", "Server.Token", "server.token",
+		".credentials.yaml", "credentials.json",
+		// 扩展名
+		"tls.key", "cert.pem", "agent.env", "client.p12", "bundle.pfx",
+		// 子串
+		"my-secret.txt", "credential-cache.dat", "db-password.txt", "passwd.conf", "sub/apitoken.txt",
+	}
+	for _, name := range excluded {
+		if err := os.WriteFile(filepath.Join(src, filepath.FromSlash(name)), []byte("TOP-SECRET-VALUE"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(base, "out", "demo.tar.gz")
+	var out bytes.Buffer
+	got, err := createBackupWithPath(src, target, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != target {
+		t.Fatalf("backup path = %q, want %q", got, target)
+	}
+	if !strings.Contains(out.String(), "打包文件数: 6") || !strings.Contains(out.String(), "跳过文件数: 16") ||
+		!strings.Contains(out.String(), "跳过凭据文件数: 16") {
+		t.Fatalf("unexpected backup summary:\n%s", out.String())
+	}
+	pkgInfo, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkgInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("backup package mode = %o, want 600", pkgInfo.Mode().Perm())
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gz)
+	entries := map[string]string{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr.Mode&0o777 != 0o600 {
+			t.Fatalf("entry %s mode = %o, want 600", hdr.Name, hdr.Mode&0o777)
+		}
+		b, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), "TOP-SECRET-VALUE") {
+			t.Fatalf("credential content leaked into %s", hdr.Name)
+		}
+		entries[hdr.Name] = string(b)
+	}
+	if len(entries) != len(keep) {
+		t.Fatalf("archive entries = %v", entries)
+	}
+	for _, name := range keep {
+		if entries[name] != "keep:"+name {
+			t.Fatalf("missing or altered entry %s: %v", name, entries)
+		}
 	}
 }
 
@@ -497,6 +596,268 @@ func TestNoBackupWinsOverDryRunAndHelpDocumentsIt(t *testing.T) {
 	for _, help := range []string{usageText(), uninstallUsageText()} {
 		if !strings.Contains(help, "--no-backup") || !strings.Contains(help, "--dry-run") || !strings.Contains(help, "为准") || !strings.Contains(help, "不打印备份计划") {
 			t.Fatalf("help does not document priority:\n%s", help)
+		}
+	}
+}
+
+func credentialListLines(out string) []string {
+	const heading = "  跳过的凭据文件:\n"
+	i := strings.Index(out, heading)
+	if i < 0 {
+		return nil
+	}
+	rest := out[i+len(heading):]
+	var lines []string
+	for _, line := range strings.Split(rest, "\n") {
+		if !strings.HasPrefix(line, "    ") {
+			break
+		}
+		lines = append(lines, strings.TrimPrefix(line, "    "))
+	}
+	return lines
+}
+
+func TestCreateBackupDirectoryNamesDoNotTriggerCredentialExclusion(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "cfg")
+	names := []string{
+		"tokenizer-cache/weights.txt",
+		"secret-config/app.toml",
+		"credentials/passwords/data.json",
+	}
+	for _, name := range names {
+		p := filepath.Join(src, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("keep:"+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(base, "out", "demo.tar.gz")
+	var out bytes.Buffer
+	if _, err := createBackupWithPath(src, target, &out); err != nil {
+		t.Fatal(err)
+	}
+	s := out.String()
+	if !strings.Contains(s, "打包文件数: 3") || !strings.Contains(s, "跳过凭据文件数: 0\n") {
+		t.Fatalf("unexpected backup summary:\n%s", s)
+	}
+	if lines := credentialListLines(s); len(lines) != 0 {
+		t.Fatalf("directory names must not add credential files: %v", lines)
+	}
+	entries := readBackupEntries(t, target)
+	for _, name := range names {
+		if entries[name] != "keep:"+name {
+			t.Fatalf("missing or altered entry %s: %v", name, entries)
+		}
+	}
+}
+
+func TestCreateBackupNonRegularFilesNotCountedAsCredentials(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fifo requires unix")
+	}
+	base := t.TempDir()
+	src := filepath.Join(base, "cfg")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("keep.txt", filepath.Join(src, "secret-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(src, "token.fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(base, "out", "demo.tar.gz")
+	var out bytes.Buffer
+	if _, err := createBackupWithPath(src, target, &out); err != nil {
+		t.Fatal(err)
+	}
+	s := out.String()
+	if !strings.Contains(s, "打包文件数: 1") || !strings.Contains(s, "跳过文件数: 2") ||
+		!strings.Contains(s, "跳过凭据文件数: 0\n") {
+		t.Fatalf("unexpected backup summary:\n%s", s)
+	}
+	if lines := credentialListLines(s); len(lines) != 0 {
+		t.Fatalf("non-regular files must not be listed as credentials: %v", lines)
+	}
+	var plan bytes.Buffer
+	if err := planBackup(src, target, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.String(), "跳过凭据文件数 0)") || strings.Contains(plan.String(), "跳过的凭据文件:") {
+		t.Fatalf("unexpected plan:\n%s", plan.String())
+	}
+}
+
+func TestCreateBackupZeroCredentialsPrintsCountOnly(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "cfg")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "f.txt"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(base, "out", "demo.tar.gz")
+	var out bytes.Buffer
+	if _, err := createBackupWithPath(src, target, &out); err != nil {
+		t.Fatal(err)
+	}
+	s := out.String()
+	if !strings.Contains(s, "  跳过凭据文件数: 0\n") {
+		t.Fatalf("missing zero credential count:\n%s", s)
+	}
+	if strings.Contains(s, "  跳过的凭据文件:") {
+		t.Fatalf("must not print credential heading when count is zero:\n%s", s)
+	}
+}
+
+func TestCreateBackupListsExcludedCredentialFilesSortedWithoutContent(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "cfg")
+	if err := os.MkdirAll(filepath.Join(src, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	excluded := []string{".credentials.yaml", "AUTH.JSON", "sub/apitoken.txt", "tls.key"}
+	for _, name := range excluded {
+		p := filepath.Join(src, filepath.FromSlash(name))
+		if err := os.WriteFile(p, []byte("TOP-SECRET-VALUE"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(base, "out", "demo.tar.gz")
+	var out bytes.Buffer
+	if _, err := createBackupWithPath(src, target, &out); err != nil {
+		t.Fatal(err)
+	}
+	s := out.String()
+	if !strings.Contains(s, "  跳过凭据文件数: 4\n") {
+		t.Fatalf("unexpected credential count:\n%s", s)
+	}
+	if strings.Contains(s, "TOP-SECRET-VALUE") {
+		t.Fatalf("credential content leaked into output:\n%s", s)
+	}
+	want := []string{".credentials.yaml", "AUTH.JSON", "sub/apitoken.txt", "tls.key"}
+	got := credentialListLines(s)
+	if len(got) != len(want) {
+		t.Fatalf("credential list = %v, want %v\n%s", got, want, s)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("credential list = %v, want %v", got, want)
+		}
+	}
+	countIdx := strings.Index(s, "  跳过凭据文件数: 4\n")
+	headingIdx := strings.Index(s, "  跳过的凭据文件:\n")
+	if countIdx < 0 || headingIdx < countIdx {
+		t.Fatalf("credential list must follow count line:\n%s", s)
+	}
+}
+
+func TestCreateBackupCredentialListSortedWhenWalkOrderDiffers(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "cfg")
+	if err := os.MkdirAll(filepath.Join(src, "a-token"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "a-token.txt"), []byte("TOP-SECRET-VALUE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "a-token", "c.token"), []byte("TOP-SECRET-VALUE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(base, "out", "demo.tar.gz")
+	var out bytes.Buffer
+	got, err := createBackupWithPath(src, target, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "" {
+		t.Fatalf("backup path = %q, want empty", got)
+	}
+	s := out.String()
+	if !strings.Contains(s, "  跳过凭据文件数: 2\n") {
+		t.Fatalf("missing credential count:\n%s", s)
+	}
+	want := []string{"a-token.txt", "a-token/c.token"}
+	lines := credentialListLines(s)
+	if len(lines) != len(want) {
+		t.Fatalf("credential list = %v, want %v\n%s", lines, want, s)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Fatalf("credential list = %v, want %v", lines, want)
+		}
+	}
+	if _, err := os.Stat(target); err == nil {
+		t.Fatal("empty archive must not be created")
+	}
+}
+
+func TestUninstallDryRunListsCredentialFilesWithoutCreatingArchive(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("UPAGT_HOME", root)
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	if err := os.MkdirAll(filepath.Join(cfgDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "notes.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"auth.json", "sub/tls.key"} {
+		p := filepath.Join(cfgDir, filepath.FromSlash(name))
+		if err := os.WriteFile(p, []byte("TOP-SECRET-VALUE"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(t.TempDir(), "ran")
+	writeTestAgent(t, root, "demo", config.AgentFile{Update: "true", Check: "echo 1.0.0", Uninstall: "touch " + marker, ConfigDir: cfgDir}, true)
+	out := captureStdout(t, func() {
+		if code := runUninstall([]string{"--dry-run", "demo"}, false, false); code != 0 {
+			t.Fatalf("exit = %d", code)
+		}
+	})
+	if !strings.Contains(out, "备份计划: 将打包 1 个文件 ->") || !strings.Contains(out, "跳过凭据文件数 2)") {
+		t.Fatalf("plan missing credential count:\n%s", out)
+	}
+	if strings.Contains(out, "TOP-SECRET-VALUE") {
+		t.Fatalf("credential content leaked into plan:\n%s", out)
+	}
+	want := []string{"auth.json", "sub/tls.key"}
+	got := credentialListLines(out)
+	if len(got) != len(want) {
+		t.Fatalf("plan credential list = %v, want %v\n%s", got, want, out)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("plan credential list = %v, want %v", got, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "backups")); err == nil {
+		t.Fatal("dry run must not create backups dir")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("dry run executed uninstall command")
+	}
+}
+
+func TestUninstallHelpDocumentsBackupPermissionsAndCredentials(t *testing.T) {
+	help := uninstallUsageText()
+	for _, want := range []string{
+		"0600", "不保留原文件权限", "config.toml", "config.yaml", "config.json", "settings.json",
+		"secret/credential/password/passwd/token", "列出被排除的凭据文件名", "不打印内容", "单独留存",
+		"--dry-run 查看被排除的凭据文件列表", "自行复制留存",
+	} {
+		if !strings.Contains(help, want) {
+			t.Fatalf("help missing %q:\n%s", want, help)
 		}
 	}
 }

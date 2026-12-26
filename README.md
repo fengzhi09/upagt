@@ -158,7 +158,7 @@ upagt uninstall --no-backup <name> [...]
 
 每个条目依次:进程闸门(有同名进程时先跑中断模板,仍有进程就中止并列出进程,不终止任何进程;`--force` 跳过)→ 备份 → 执行卸载命令 → 把总配置里该条目置为关闭。不支持 `all`。
 
-备份只收 `config_dir` 下 1 MiB 以内的普通文件,跳过符号链接、超过 1 MiB 的文件、`.sqlite`/`.db`/`.log`/`.wal`/`.shm`,以及 `sessions`、`cache`、`logs`、`attachments`、`plugins`、`releases`、`install`、`node_modules` 等目录整棵子树。压缩包写到 `$UPAGT_HOME/backups/<name>-<YYYYMMDD-HHMMSS>.tar.gz`,同名已存在时追加 `-2`、`-3`,不覆盖。**只备份,不删配置**;卸载后打印压缩包路径与大小,配置目录留在原地,由你自己决定怎么处理。
+备份只收 `config_dir` 下 1 MiB 以内的普通文件,跳过符号链接、超过 1 MiB 的文件、`.sqlite`/`.db`/`.log`/`.wal`/`.shm`,以及 `sessions`、`cache`、`logs`、`attachments`、`plugins`、`releases`、`install`、`node_modules` 等目录整棵子树。文件名看起来像凭据的普通文件也不进包,按 basename 忽略大小写匹配:精确名 `.credentials.json`/`.credentials.yaml`/`.credentials.yml`/`credentials.json`/`credentials.yaml`/`credentials.yml`/`auth.json`/`server.token`,扩展名 `.key`/`.token`/`.env`/`.pem`/`.p12`/`.pfx`,basename 含 `secret`/`credential`/`password`/`passwd`/`token`。`config.toml`、`config.yaml`、`config.json`、`settings.json` 这类通用配置照常进包。压缩包写到 `$UPAGT_HOME/backups/<name>-<YYYYMMDD-HHMMSS>.tar.gz`,同名已存在时追加 `-2`、`-3`,不覆盖。压缩包文件与包内每个条目的权限都是 0600,不保留原文件权限。**只备份,不删配置**;卸载后打印压缩包路径与大小,配置目录留在原地,由你自己决定怎么处理。备份完成与 `--dry-run` 的输出都有 `跳过凭据文件数` 一行,后面逐行列出被排除的凭据文件路径(相对 `config_dir`,不打印内容);一个可打包的文件都没有时也打印同样的计数与列表,不生成空包。凭据不进包,恢复时要自己单独留存,建议先跑 `--dry-run` 看名单再卸载。
 
 卸载成功后该条目在总配置里变成关闭,`all` 不会再装它,`upagt setting enable <name>` 恢复。按名字点名仍然会执行,并在升级前打印该条目已有的备份包(新的在前),不自动恢复。
 
@@ -395,6 +395,7 @@ scripts/release.sh v0.1.0
 - kimi-desktop 的 `linux/arm64` 套壳修法(2026-12-24):脚本给 Chrome 传独立 `--user-data-dir` 后,真实升级触发了「备份成 `.bak-<时间戳>` 再原子覆盖」这条路径(备份 `kimi-code-app.sh.bak-20261224-230300` 与原文件逐字节一致),覆盖后的脚本开出的窗口 `WM_CLASS` 是 `("127.0.0.1", "KimiCode")`,`wmctrl -lx` 显示 `127.0.0.1.KimiCode`;独立 Chrome 实例在窗口关闭后自行退出,真实状态目录没有被写。
 - kimi-desktop 的 `linux/arm64` 真机实测(2026-12-24,报告 `/tmp/accept-upagt-real-arm64.md`):用 `e3b6372` 的本机构建替换 `~/.local/bin/upagt` 后,真实升级(`2.11.0 → 2.11.0`,三个文件「未变」、无备份、无 sudo、升级后校验成功、退出码 0)、真实卸载(临时 `UPAGT_HOME` 加 `setting sync` 提供卸载命令,`rm -f` 删掉三个文件,`enabled` 置 false,退出码 0)、新装(三个「新建」,与手工备份逐字节一致,退出码 0)与 `kimi web` 套壳(3 秒内 `127.0.0.1:58660` 监听,Chrome 开出窗口,带 token 的 `/api/v1/meta` 返回 200、不带 token 返回 401)都跑通,清理后本机内容回到实测前。
 - kimi-desktop 的 `linux/arm64` 套壳权限收紧(2026-12-25):脚本在 `mkdir -p "$STATE_DIR"` 后 `chmod 700`,已有的 `url` 与 `server.log` 各收紧到 600,新建 `server.log` 与写完 `url` 后各收紧到 600,启动 Chrome 前先建 `chrome-profile` 再 `chmod 700`。用 `/tmp` 里的桩 `kimi`、桩 `google-chrome`、桩 `notify-send` 跑了三条路径:启动新实例(700/600/600/700,kimi 调用 1 次,Chrome 收到 `--app`、`--class=KimiCode`、`--user-data-dir`、`--no-first-run`、`--no-default-browser-check`)、复用已有实例(先把权限改回 775/664 再跑,收敛回 700/600/600/700,kimi 调用 0 次,`url` 未被改写)、启动失败(退出码 1,目录已是 700,`url` 与 `server.log` 是 600,`chrome-profile` 未创建,通知被记录)。独立验收(mcode MiniMax-M3.1-Flash,advisor off)判定有条件通过,P1 0 条、P2 1 条(没有 Google Chrome 时走 `xdg-open`,带 token 的 URL 进默认浏览器自己的历史库)、P3 6 条。没有开真实窗口,没有起真实 `kimi web`,真实状态目录与本机已装脚本都没有被碰。
+- U12 备份权限与凭据排除、U13 输出列出被排除的凭据文件名、U14 补齐可打包文件为 0 的场景(2026-12-25):备份包文件与包内每个条目都是 0600;凭据文件按 basename 忽略大小写排除,精确名、扩展名、子串三类规则各有用例;`config.toml`、`config.yaml`、`config.json`、`settings.json` 照常进包;备份完成与 `--dry-run` 计划都打印 `跳过凭据文件数` 并逐行列出被排除的凭据文件路径,不打印内容;一个可打包的文件都没有时两条路径都打印同样的计数与列表,不生成空包;`--help` 写明 0600、三类规则、通用配置照常进包、输出列出文件名、恢复时凭据需单独留存、卸载前先跑 `--dry-run`。用真实入口 `upagt uninstall demo` 在临时 `UPAGT_HOME` 上实跑:包权限 600,包内条目全是 `-rw-------`,凭据文件被跳过且包内没有凭据内容,`--dry-run` 不建包,真实 `~/.upagt` 未被碰。三轮独立验收(mcode MiniMax-M3.1-Flash,advisor off):U12 有条件通过(P1 0、P2 2、P3 5),U13 有条件通过(P1 0、P2 1、P3 4),U14 通过(P1 0、P2 1 是文档债、P3 4);U13 的 P2 由 U14 修掉,U14 的 P2 由本轮文档修掉。
 
 未验证:
 
@@ -492,6 +493,9 @@ scripts/release.sh v0.1.0
 - kimi-desktop 的 `linux/arm64` 套壳给 Chrome 传独立 `--user-data-dir`(`$STATE_DIR/chrome-profile`),让 `--class=KimiCode` 在 Chrome 已在运行时也生效(2026-12-24 实测,窗口 `WM_CLASS` 从 `("127.0.0.1", "Google-chrome")` 变成 `("127.0.0.1", "KimiCode")`)。代价是这个独立配置目录留在状态目录里,实测首启 5.5–8.1 MB、加载 Kimi web UI 后约 19 MB,卸载时不清;`WM_CLASS` 的第一个串仍是 `127.0.0.1`,`StartupWMClass=KimiCode` 匹配的是第二个串。窗口标题带当前会话名。
 - kimi-desktop 的 `linux/arm64` 新建套壳文件用固定模式(脚本 0755、desktop 与图标 0644),不保留原文件的权限;实测里原文件是 775/664,新装后变成 755/644。内容相同时走「未变」,不动权限。
 - kimi-desktop 套壳的独立 Chrome 配置目录会把带 token 的 URL 写进浏览器历史(`Default/History`、`Default/Sessions`),卸载时不清。仓库里的脚本已把状态目录收紧到 700、`url` 与 `server.log` 收紧到 600、`chrome-profile` 收紧到 700(2026-12-25,只用 `/tmp` 桩程序验证过,没有在真机上跑);已装旧脚本的机器要等下一次升级覆盖脚本并启动一次才收敛,在此之前状态目录仍是 775、`url` 与 `server.log` 仍是 664。收紧只挡同机其他用户,token 仍留在磁盘上,卸载仍然不清理。没有 Google Chrome 的机器走 `xdg-open`,带 token 的 URL 会进默认浏览器自己的历史库,那部分权限由浏览器决定,本轮没有堵。点一次图标会拉起一整套独立 Chrome(实测 12–25 个进程),关闭窗口后 10 秒内自行退出。
+- 凭据排除按文件名匹配,不看内容,会误伤正常文件:实测 `TOKENIZER.json`、`token_counts.json` 被 `token` 子串排除,公钥 `public.key` 被 `.key` 扩展名排除。输出会逐行列出被排除的文件路径,不会静默丢文件,但列表不标注哪些是误伤。`config.toml`、`config.yaml`、`config.json`、`settings.json` 这类通用配置仍然进包,里面如果写了密钥,备份包里就有。包与包内条目是 0600,同机其他用户读不到内容,但 `backups/` 目录本身是 0755,文件名与时间戳对同机其他用户可见。
+- 备份输出有几处口径容易误读。`跳过文件数` 已经包含被排除的凭据文件,例如 `跳过文件数: 6` 加 `跳过凭据文件数: 5` 表示另外只跳过了 1 个文件。`config_dir 总大小` 也把被排除的凭据文件与超过 1 MiB 的文件算进去,比实际打包的内容大。凭据文件名列表没有长度上限,一个可打包的文件都没有时列表长度等于目录文件数,最容易刷屏。列表给的是相对 `config_dir` 的路径,输出里不打印 `config_dir` 根路径,要用 `upagt setting show <name>` 查。一个可打包的文件都没有时,真实备份只打印凭据计数与列表,不打印 `跳过文件数` 与 `config_dir 总大小`,与 `--dry-run` 的计划行不对称。
+- `uninstall --help` 首句写「默认把 `config_dir` 打包到 `UPAGT_HOME/backups/<name>-<时间戳>.tar.gz`」,一个可打包的文件都没有时不成立,这时不产生压缩包。
 
 ## License
 
